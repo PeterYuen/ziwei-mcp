@@ -28,14 +28,14 @@ if node -e '
 const fs=require("fs");
 const L=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
 const init=L.find(x=>x.id===1).result;
-if(init.serverInfo.name!=="ziwei-mcp"||init.serverInfo.version!=="0.3.2")process.exit(1);
+if(init.serverInfo.name!=="ziwei-mcp"||init.serverInfo.version!=="0.4.0")process.exit(1);
 if(init.protocolVersion!=="2025-06-18")process.exit(1);
 if(!init.capabilities.tools)process.exit(1);
 const tl=L.find(x=>x.id===2).result.tools;
 if(tl.length<2||!tl.every(t=>t.inputSchema&&t.name))process.exit(1);
 if(!tl.some(t=>t.name==="ziwei_chart")||!tl.some(t=>t.name==="ziwei_sihua_layers"))process.exit(1);
 // 2026-11-03 all-tools batch: tools/list must expose every registered tool
-const EXPECTED=["ziwei_chart","ziwei_patterns","ziwei_sihua_layers","ziwei_from_city","ziwei_solar_lunar","ziwei_selftest","ziwei_compatibility","ziwei_batch_stats","ziwei_school_compare","ziwei_render"];
+const EXPECTED=["ziwei_chart","ziwei_patterns","ziwei_sihua_layers","ziwei_from_city","ziwei_solar_lunar","ziwei_flying_sihua","ziwei_selftest","ziwei_compatibility","ziwei_batch_stats","ziwei_school_compare","ziwei_render"];
 if(tl.length!==EXPECTED.length||!EXPECTED.every(n=>tl.some(t=>t.name===n)))process.exit(1);
 const call=L.find(x=>x.id===3).result;
 if(!call.content||call.content[0].type!=="text"||!JSON.parse(call.content[0].text).chart)process.exit(1);
@@ -656,5 +656,145 @@ const r12=R(12);
 eq(r12.lunar.isLeap===true&&r12.solar.month===3&&r12.solar.day===22,"leap m2 d1 -> 2023-03-22 wrong: "+JSON.stringify(r12.solar));
 ' "$TMP/k.out"; then ok "K leapMonth: chart policy table (split/next/prev/origin/default), enum reject, from_city ignoredKeys, solar_lunar leap round-trips"; else bad "K leapMonth"; fi
 
-echo "──── A-K: $pass passed, $fail failed"
+# ── L: China DST (1935–1991 PRC windows) — 2026-12-09 batch ──────────────────
+# The engine ships dst-cn.ts but nothing consumed it, so every birth inside a
+# DST window was silently computed from a clock reading 1 h ahead of standard
+# time. Default warns only (engine convention); dst:"subtract" is opt-in.
+L="$TMP/l.jsonl"
+printf '%s\n' \
+ '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+ '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2}}}' \
+ '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1988,"month":7,"day":15,"hour":12,"minute":30,"gender":"male","longitude":116.4}}}' \
+ '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1988,"month":7,"day":15,"hour":12,"minute":30,"gender":"male","longitude":116.4,"dst":"subtract"}}}' \
+ '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1988,"month":7,"day":15,"hour":11,"minute":50,"gender":"male","longitude":116.4}}}' \
+ '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1988,"month":7,"day":15,"hour":11,"minute":50,"gender":"male","longitude":116.4,"dst":"subtract"}}}' \
+ '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1988,"month":7,"day":15,"hour":11,"minute":50,"gender":"male","longitude":116.4,"dst":"off"}}}' \
+ '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":2000,"month":1,"day":1,"hour":8,"minute":0,"gender":"male"}}}' \
+ '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1990,"month":5,"day":20,"hour":8,"minute":0,"gender":"female"}}}' \
+ '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1988,"month":7,"day":15,"hour":12,"minute":30,"gender":"male","longitude":116.4,"dst":"bogus"}}}' \
+ '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ziwei_from_city","arguments":{"year":1988,"month":7,"day":15,"hour":12,"minute":30,"gender":"male","city":"Beijing"}}}' \
+ '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"ziwei_sihua_layers","arguments":{"year":2026,"gender":"male","birth":{"year":1988,"month":7,"day":15,"hour":12,"minute":30,"longitude":116.4},"layers":["liunian"]}}}' \
+ '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"ziwei_render","arguments":{"year":1988,"month":7,"day":15,"hour":12,"minute":30,"gender":"male","longitude":116.4}}}' \
+ '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ziwei_compatibility","arguments":{"a":{"year":1988,"month":7,"day":15,"hour":12,"minute":30,"gender":"male"},"b":{"year":1990,"month":5,"day":20,"hour":8,"minute":0,"gender":"female"}}}}' \
+ '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"ziwei_school_compare","arguments":{"year":1988,"month":7,"day":15,"hour":11,"minute":50,"gender":"male","longitude":116.4}}}' \
+ '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"ziwei_school_compare","arguments":{"year":1988,"month":7,"day":15,"hour":11,"minute":50,"gender":"male","longitude":116.4,"dst":"subtract"}}}' \
+ '{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1988,"month":7,"day":15,"hour":0,"minute":30,"gender":"male","dst":"subtract"}}}' \
+ | "$TSX" "$SRV" > "$TMP/l.out" 2>/dev/null
+if node -e '
+const fs=require("fs");
+const L=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
+const g=id=>L.find(x=>x.id===id);
+const R=id=>{if(!g(id).result||g(id).result.isError)throw new Error("id "+id+" isError: "+(g(id).result?g(id).result.content[0].text.slice(0,150):"no result"));return JSON.parse(g(id).result.content[0].text)};
+const eq=(cond,msg)=>{if(!cond){console.error(msg);process.exit(1)}};
+// Gold birth (1986-12-08) is OUTSIDE the 1986 window (5/4–9/14): the new meta
+// field must be a no-op there, so section B stays byte-identical.
+const gold=R(2).meta.chinaDST;
+eq(gold.detected===false&&gold.applied===false,"gold birth flagged as DST: "+JSON.stringify(gold));
+eq(gold.mode==="warn","default dst mode must be warn, got "+gold.mode);
+// 1988 window = 4/10–9/11 → 7/15 is inside; warn-only leaves the chart alone.
+const w=R(3).meta.chinaDST;
+eq(w.detected===true&&w.applied===false,"warn mode must flag without shifting: "+JSON.stringify(w));
+eq(w.span&&w.span.startMonth===4&&w.span.startDay===10&&w.span.endMonth===9&&w.span.endDay===11,"1988 span wrong: "+JSON.stringify(w.span));
+eq(R(3).meta.trueSolarTime.clock==="12:09:46","warn true-solar clock changed: "+R(3).meta.trueSolarTime.clock);
+// subtract rolls the clock back 1 h and says so.
+const s=R(4).meta.chinaDST;
+eq(s.detected===true&&s.applied===true,"subtract did not apply: "+JSON.stringify(s));
+eq(s.clockBefore==="1988-07-15 12:30"&&s.clockAfter==="1988-07-15 11:30","subtract clock echo wrong: "+JSON.stringify(s));
+eq(R(4).meta.trueSolarTime.clock==="11:09:46","subtract true-solar clock wrong: "+R(4).meta.trueSolarTime.clock);
+// THE POINT: a DST reading can land the birth in a different 时辰. 11:50 clock
+// is 午 (branch 6) as given, but 巳 (branch 5) once converted.
+eq(R(5).meta.hourBranch==="6(午)","11:50 warn branch wrong: "+R(5).meta.hourBranch);
+eq(R(6).meta.hourBranch==="5(巳)","11:50 subtract branch wrong: "+R(6).meta.hourBranch);
+eq(R(5).chart.lunarInfo.fourPillars.join("/")!==R(6).chart.lunarInfo.fourPillars.join("/"),"DST shift did not change fourPillars");
+// off: check suppressed, raw clock used.
+const off=R(7).meta.chinaDST;
+eq(off.detected===true&&off.applied===false&&off.mode==="off","dst:off wrong: "+JSON.stringify(off));
+eq(R(7).meta.hourBranch===R(5).meta.hourBranch,"dst:off changed the chart");
+// 2000 is after every window; 1990 (4/15–9/16) is inside.
+eq(R(8).meta.chinaDST.detected===false&&R(8).meta.chinaDST.span===undefined,"year 2000 flagged/span present: "+JSON.stringify(R(8).meta.chinaDST));
+eq(R(9).meta.chinaDST.detected===true&&R(9).meta.chinaDST.span.startDay===15,"1990 window wrong: "+JSON.stringify(R(9).meta.chinaDST));
+// invalid enum rejected cleanly
+if(!g(10).result||g(10).result.isError!==true||!/dst must be/.test(g(10).result.content[0].text)){console.error("bad dst not isError: "+JSON.stringify(g(10).result));process.exit(1)}
+// every other birth-taking tool carries the flag through
+eq(R(11).meta.chinaDST.detected===true,"from_city chinaDST missing");
+eq(!(R(11).meta.ignoredKeys||[]).includes("dst"),"from_city ignored dst: "+JSON.stringify(R(11).meta.ignoredKeys));
+eq(R(12).meta.chinaDST.detected===true,"sihua_layers chinaDST missing");
+eq(R(13).meta.chinaDST.detected===true,"render chinaDST missing");
+eq(R(14).sides.a.chinaDST.detected===true&&R(14).sides.b.chinaDST.detected===true,"compatibility per-side chinaDST missing");
+eq(R(15).meta.chinaDST.applied===false&&R(16).meta.chinaDST.applied===true,"school_compare dst not threaded");
+// clock-adjust.ts never changes the DATE, so a 00:30 DST reading cannot be
+// rolled back — the tool must refuse rather than silently move the day.
+if(!g(17).result||g(17).result.isError!==true||!/crossing midnight/.test(g(17).result.content[0].text)){console.error("midnight-crossing subtract not refused: "+JSON.stringify(g(17).result));process.exit(1)}
+' "$TMP/l.out"; then ok "L chinaDST: warn/subtract/off, 时辰 boundary change, span table, all birth-taking tools carry the flag"; else bad "L chinaDST"; fi
+
+# ── M: ziwei_flying_sihua (飞星四化) — 2026-12-09 batch ──────────────────────
+# Engine primitives (buildAllSelfSihua / findIncomingPalaces) were never exposed.
+M="$TMP/m.jsonl"
+printf '%s\n' \
+ '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+ '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2}}}' \
+ '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2}}}' \
+ '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2,"fromPalace":"夫妻宫"}}}' \
+ '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2,"fromPalace":"事业"}}}' \
+ '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2,"fromPalace":"第九宫"}}}' \
+ '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2,"dst":"bogus"}}}' \
+ '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{"year":2023,"month":4,"day":10,"hour":12,"minute":0,"gender":"male","leapMonth":"split"}}}' \
+ '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{}}}' \
+ '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{"year":2023,"month":4,"day":10,"hour":12,"minute":0,"gender":"male","leapMonth":"prev-month"}}}' \
+ '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2,"intoPalace":"命宫"}}}' \
+ | "$TSX" "$SRV" > "$TMP/m.out" 2>/dev/null
+if node -e '
+const fs=require("fs");
+const L=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
+const g=id=>L.find(x=>x.id===id);
+const R=id=>{if(!g(id).result||g(id).result.isError)throw new Error("id "+id+" isError: "+(g(id).result?g(id).result.content[0].text.slice(0,150):"no result"));return JSON.parse(g(id).result.content[0].text)};
+const eq=(cond,msg)=>{if(!cond){console.error(msg);process.exit(1)}};
+const f=R(2), c=R(3).chart;
+eq(f.yearStem==="丙","gold year stem wrong: "+f.yearStem);
+// 生年四化 must agree with the natal chart itself (the engine marks siHua on the
+// star objects) — landing palaces from two independent code paths must match.
+const byStar={ 天同:"禄", 天机:"权", 文昌:"科", 廉贞:"忌"};
+for(const e of f.natalSihua){
+  eq(byStar[e.star]===e.sihua,"unexpected natal pairing "+JSON.stringify(e));
+  const p=c.palaces.find(pp=>pp.name===e.palace);
+  const st=p&&p.stars.find(ss=>ss.name===e.star);
+  eq(st&&st.siHua===e.sihua,"natalSihua landing disagrees with chart: "+JSON.stringify(e));
+}
+// 来因宫 is the palace whose 宫干 equals the birth-year stem (丙). The gold
+// chart puts 丙 on 申 = 财帛, so all four transforms trace back there.
+eq(Object.keys(f.laiYin).length===4,"laiYin incomplete");
+for(const k of ["禄","权","科","忌"]){
+  const t=f.laiYin[k].triggeredBy;
+  eq(t.length===1&&t[0].palace==="财帛"&&t[0].stem==="丙","laiYin "+k+" wrong: "+JSON.stringify(t));
+}
+// 宫干自化: 命宮 is 庚子 and 天同/太阴 both sit there → 忌天同 + 科太阴.
+const mgSelf=f.selfSihua.find(s=>s.palace==="命宫");
+eq(mgSelf&&mgSelf.stem==="庚"&&mgSelf.marks.some(m=>m.sihua==="忌"&&m.star==="天同"),"命宫 自化 忌天同 missing: "+JSON.stringify(mgSelf));
+eq(f.selfSihua.every(s=>s.marks.length>0),"empty palace leaked into selfSihua");
+// flyingFrom defaults to 命宮 (庚): 忌 flies onto 天同, which sits IN 命宮.
+eq(f.flyingFrom.palace==="命宫"&&f.flyingFrom.stem==="庚","default flyingFrom wrong: "+JSON.stringify(f.flyingFrom));
+eq(f.flyingFrom.transforms.some(t=>t.sihua==="忌"&&t.star==="天同"&&t.landsIn==="命宫"),"命宫 flying 忌 wrong: "+JSON.stringify(f.flyingFrom.transforms));
+// flyingInto excludes the palace itself and never double-counts.
+const into=f.flyingInto;
+eq(into.palace==="命宫"&&into.hits.every(h=>h.fromPalace!=="命宫"),"flyingInto includes itself: "+JSON.stringify(into.hits.map(h=>h.fromPalace)));
+eq(into.hits.some(h=>h.sihua==="禄"&&h.star==="天同"&&h.fromPalace==="财帛"&&h.fromStem==="丙"),"flyingInto missing 丙 from 财帛: "+JSON.stringify(into.hits));
+eq(f.counts.flyingIntoHits===into.hits.length,"flyingIntoHits count wrong");
+// explicit intoPalace identical to the default (命宫 is the default target)
+const f11=R(11);
+eq(JSON.stringify(f11.flyingInto)===JSON.stringify(into),"explicit intoPalace differs from default");
+// palace-name spelling: 宫 suffix and the 事业 synonym both resolve
+eq(R(4).flyingFrom.palace==="夫妻","夫妻宫 not resolved: "+JSON.stringify(R(4).flyingFrom));
+eq(R(5).flyingFrom.palace==="官禄","事业 not aliased to 官禄: "+JSON.stringify(R(5).flyingFrom));
+if(!g(6).result||g(6).result.isError!==true||!/unknown palace/.test(g(6).result.content[0].text)){console.error("bad palace not isError: "+JSON.stringify(g(6).result));process.exit(1)}
+if(!g(7).result||g(7).result.isError!==true||!/dst must be/.test(g(7).result.content[0].text)){console.error("bad dst not isError: "+JSON.stringify(g(7).result));process.exit(1)}
+if(!g(9).result||g(9).result.isError!==true||!/year must be an integer/.test(g(9).result.content[0].text)){console.error("empty args not isError: "+JSON.stringify(g(9).result));process.exit(1)}
+// leapMonth policy reaches the flying layer: 2023-04-10 is 三月 under split,
+// 二月 under prev-month, so the whole palace layout (and every landing) moves.
+const f8=R(8), f10=R(10);
+eq(f8.yearStem===f10.yearStem,"leapMonth changed the year stem");
+eq(JSON.stringify(f8.natalSihua.map(e=>e.palace))!==JSON.stringify(f10.natalSihua.map(e=>e.palace)),"leapMonth did not change landing palaces");
+eq(JSON.stringify(f8.selfSihua.map(s=>s.palace))!==JSON.stringify(f10.selfSihua.map(s=>s.palace)),"leapMonth did not change selfSihua layout");
+' "$TMP/m.out"; then ok "M flying-sihua: natal/self/来因宫 consistency with ziwei_chart, palace spellings, leapMonth, validation"; else bad "M flying-sihua"; fi
+
+echo "──── A-M: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

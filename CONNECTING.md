@@ -1,8 +1,8 @@
 # ziwei-mcp — Connection Info (for testing in other systems)
 
 **Server:** ziwei-mcp · two transports:
-- **stdio** v0.3.2 (Phase 1) — local processes only
-- **Streamable HTTP** v0.3.2 (Phase 2) — LAN/remote via URL, bearer-token
+- **stdio** v0.4.0 (Phase 1) — local processes only
+- **Streamable HTTP** v0.4.0 (Phase 2) — LAN/remote via URL, bearer-token
 
 **Engine:** vendored ziwei-doushu @ `906bd93` (engine @ upstream 21114e3 + true-solar longitude fix) (MIT, upstream github.com/Renhuai123/ziwei-doushu)
 Both transports share one implementation module (`tools.ts`) — identical tool behaviour.
@@ -12,7 +12,7 @@ Both transports share one implementation module (`tools.ts`) — identical tool 
 **URL:** `http://<host>:9878/mcp` (the daemon binds 0.0.0.0 — remote clients use the host's own LAN address)
 **Token:** read `services/ziwei-mcp/.token` on the server host (chmod 600) — send it as
 `Authorization: Bearer <token>` or `?token=<token>` (either accepted). Missing/wrong → 401.
-**Health:** `GET /health` (no auth) → `{"status":"ok","server":"ziwei-mcp","version":"0.3.2"}`
+**Health:** `GET /health` (no auth) → `{"status":"ok","server":"ziwei-mcp","version":"0.4.0"}`
 **Service:** `systemctl --user {start,restart,status} ziwei-mcp` (enabled at boot, Linger=yes)
 
 ### Remote client config (streamable HTTP — most MCP clients accept `url`)
@@ -44,7 +44,7 @@ curl -s -X POST http://127.0.0.1:9878/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}'
 ```
 
-Expected: `serverInfo` `ziwei-mcp/0.3.2`, then `tools/list` returns all ten tools.
+Expected: `serverInfo` `ziwei-mcp/0.4.0`, then `tools/list` returns all eleven tools.
 
 ### HTTP protocol details
 
@@ -108,11 +108,13 @@ For clients with a different config key layout (e.g. `servers`, `mcp.server`, pe
 mcporter call ziwei-mcp.ziwei_chart --args '{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2}'
 mcporter call ziwei-mcp.ziwei_patterns --args '{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2}'
 mcporter call ziwei-mcp.ziwei_sihua_layers --args '{"year":2026,"gender":"male","birth":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"longitude":114.2},"layers":["daxian","liunian","liuyue"],"lunarMonth":10}'
+mcporter call ziwei-mcp.ziwei_flying_sihua --args '{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2,"fromPalace":"命宫"}'
 ```
 
 ## Tools
 
-Ten tools (2026-11-10 patterns batch; 2026-11-03 all-tools batch). All accept
+Eleven tools (2026-12-09 chinaDST + flying-sihua batch; 2026-11-10 patterns
+batch; 2026-11-03 all-tools batch). All accept
 solar birth data unless noted; all are stateless, deterministic, zero-LLM.
 Example calls below use the gold birth (synthetic anchor 1986-12-08 23:45 male
 lon 114.2).
@@ -154,6 +156,27 @@ none of the 49 table entries):
 → patterns: 机月同梁(excellent), 巨日同宫(good), 天同化禄入命(good), 化权入官(good).
 Strict-table example: `{"year":1990,"month":5,"day":20,"hour":8,"minute":0,"gender":"female"}`
 → adds 坐贵向贵 (strict, 定贵局第9条) and reports `mingGong.borrowedFrom` (命宮 empty in 丑).
+
+### `ziwei_flying_sihua` (new 2026-12-09)
+Natal flying-star 四化 — 生年四化 landing palaces, 宫干自化, 来因宫, and 飞宫四化
+out of / into any palace. Same birth params as `ziwei_chart` (incl. `longitude`,
+`leapMonth`, `dst`) plus optional `fromPalace` (default `命宫`) and `intoPalace`
+(default = `fromPalace`). Palace names accept the chart's own 2-character forms
+(`命宫 兄弟 夫妻 子女 财帛 疾厄 迁移 仆役 官禄 田宅 福德 父母`), the `宫`-suffixed
+spellings, and `事业`→`官禄` / `交友`→`仆役`. Returns
+`{meta, yearStem, natalSihua, selfSihua, laiYin, flyingFrom, flyingInto, counts, notes}`.
+
+All judgements come from the engine's `sihua.ts` primitives
+(`buildAllSelfSihua`, `findIncomingPalaces`, `getSiHuaByStem`) — this tool only
+assembles them, so `natalSihua[].palace` must agree with `ziwei_chart`'s own
+`stars[].siHua` marks (test section M asserts that cross-check).
+
+- `laiYin[k].triggeredBy` is the palace whose 宫干 produces transform `k` — i.e.
+  the 来因宫. For the gold birth the year stem 丙 sits on 申 = 财帛, so all four
+  transforms trace there.
+- `flyingInto` excludes the target palace itself (that reading is `flyingFrom` /
+  `selfSihua`) so nothing is double-counted.
+- Natal structure only. Flow-year / flow-month layers live in `ziwei_sihua_layers`.
 
 ### `ziwei_sihua_layers`
 Time-layer analysis. Required: `year` (target year) **or** `yearWindow` (ganzhi pair, see below), `gender`, `birth{year,month,day,hour,minute[,longitude]}`, `layers` (any of `daxian|liunian|liuyue|liuri|liushi`). For liuyue give `lunarMonth` (direct), `month` (solar, converted internally), or `flowDate` (resolved by day — see straddle note below). For liuri/liushi give `flowDate{year,month,day}` (+ `flowHour` for liushi). Returns per-layer stem + transforms keyed 禄/权/科/忌 with `{star, palace}`, plus daxian ageRanges/currentLayerIndex. **Caveat:** below-month (day/hour) planning is unsupported by birth-time precision — liuri/liushi are informational only.
@@ -289,7 +312,7 @@ printf '%s\n' \
      <repo-root>/services/ziwei-mcp/index.ts
 ```
 
-Expected: line 1 = initialize result (serverInfo `ziwei-mcp/0.3.2`), line 3 = both tools with schemas.
+Expected: line 1 = initialize result (serverInfo `ziwei-mcp/0.4.0`), line 3 = all 11 tools with schemas.
 
 ## Gold-standard assertion (use this to verify your client wired correctly — same on both transports)
 
@@ -309,7 +332,10 @@ stem **丙** · 祿 天同→命宮 · 權 天機→官禄 · 科 文昌→夫�
 - Token travels in cleartext HTTP — trust the LAN boundary only; do not expose port
   9878 beyond it (no TLS termination here by design).
 - Birth data is passed per call and never stored server-side (stateless by design).
-- Known engine conventions preserved: no China-DST auto-correction 1935–1991; leap-month liuyue uses base-month stem.
+- Known engine conventions preserved: leap-month liuyue uses base-month stem.
+- **China DST (1935–1991) is flagged, not auto-applied** — `meta.chinaDST` on
+  every birth-taking tool; pass `dst:"subtract"` to roll the clock back 1 h
+  through the engine's `clock-adjust.ts`. See README §中国大陆夏令时.
 - Test suites: `tests/run-tests.sh` (stdio A–G, 9/9 PASS) · `tests/http-tests.sh` (38/38 PASS against the live daemon, incl. SSE).
 
 ## Changelog — 2026-11-05 07:45 (deep-review fixes — read if you integrate)

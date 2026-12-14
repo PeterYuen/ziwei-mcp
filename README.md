@@ -135,13 +135,14 @@ HTTP instead of `command`; replace `<host>` and read the token from `.token`):
 }
 ```
 
-## Tools (10 — patterns batch 2026-11-10)
+## Tools (11 — chinaDST + flying-sihua batch 2026-12-09)
 
 | tool | one-liner |
 |---|---|
-| `ziwei_chart` | full natal chart JSON from solar birth data (true-solar correction when `longitude` given) |
+| `ziwei_chart` | full natal chart JSON from solar birth data (true-solar correction when `longitude` given; flags PRC DST windows via `meta.chinaDST`) |
 | `ziwei_patterns` | 2026-11-10: 格局 detection + 命宮 summary — 41 general detectors + the strict 《紫微斗数全书》卷一 tables (定贵/定富/定贫贱, original-book item numbers), `patterns[].strict` flags which family |
 | `ziwei_sihua_layers` | 四化 layers daxian/liunian/liuyue + liuri/liushi (day/hour: informational only) |
+| `ziwei_flying_sihua` | 2026-12-09: 飞星四化 on the natal chart — 生年四化 landing palaces, 宫干自化, 来因宫, and 飞宫四化 out of / into any palace. Pure engine primitives (`buildAllSelfSihua` / `findIncomingPalaces` / `getSiHuaByStem`), no LLM |
 | `ziwei_from_city` | chart by city name (Chinese or common English), resolved via vendored `cities.ts`; explicit `longitude` overrides |
 | `ziwei_solar_lunar` | bidirectional solar⇄lunar conversion + four-pillars for the result (1900–2050) |
 | `ziwei_selftest` | built-in gold-standard regression self-test → `{pass, checks[]}`, deterministic |
@@ -188,6 +189,7 @@ Full natal chart JSON (palaces, stars, brightness, siHua marks, daXians, fourPil
 | `longitude` | number? | degrees East; enables true-solar-time correction |
 | `latitude` | number? | accepted, inert (correction uses longitude + EoT only) |
 | `leapMonth` | `"split"`\|`"next-month"`\|`"prev-month"`\|`"origin-month"`? | 2026-11-10: 闰月 assignment policy (default `split` = 月中分界, mainstream; `next-month` = 倪师派; invalid values rejected with a clear error). Omitting it keeps the engine default — output byte-identical to pre-2026-11-10 calls |
+| `dst` | `"warn"`\|`"subtract"`\|`"off"`? | 2026-12-09: 中国大陆夏令时 (PRC DST, 1935–1991) handling. Default `warn` = flag `meta.chinaDST` only, never shift (engine `dst-cn.ts` convention). `subtract` = roll the clock back 1 h first using the engine's `clock-adjust.ts` (changes the chart; errors instead of silently changing the date when the shift would cross midnight). `off` = suppress the check |
 
 Result: `{ meta: {effectiveDate, hourBranch, trueSolarTime, fourPillars, rawInput, ...}, chart: <full ZiweiChart> }`.
 Without `longitude` the correction is inert (same chart; `meta.trueSolarTime:null`).
@@ -293,10 +295,93 @@ exact day and audit `lunarMonth`/`isLeapMonth` in every liuyue payload.
   calendar lookups (daxian ranges, solar→lunar month) use the representative
   modern-cycle year 1984–2043 matching the pair.
 
+### `ziwei_flying_sihua` (new 2026-12-09)
+
+飞星四化 on the natal chart: the same birth params as `ziwei_chart` (incl.
+`longitude` / `leapMonth` / `dst`) plus two optional palace selectors. Everything
+is assembled from the vendored engine's own primitives — `buildAllSelfSihua`,
+`findIncomingPalaces`, `getSiHuaByStem` in `sihua.ts` — so there is no
+second implementation of the 四化 tables anywhere in this service.
+
+| field | type | notes |
+|---|---|---|
+| `year` `month` `day` `hour` `minute` `gender` | | exactly as `ziwei_chart` |
+| `longitude` `leapMonth` `dst` | | exactly as `ziwei_chart` |
+| `fromPalace` | string? | palace whose 宫干 flies the four transforms out (default `命宫`). Accepts the chart's own 2-character names (`命宫 兄弟 夫妻 子女 财帛 疾厄 迁移 仆役 官禄 田宅 福德 父母`), the `宫`-suffixed spellings, and `事业`→`官禄` / `交友`→`仆役` |
+| `intoPalace` | string? | palace that receives the flying transforms (default: same as `fromPalace`) |
+
+Result shape:
+
+```jsonc
+{
+  "meta": { "effectiveDate": "...", "chinaDST": {...}, "fourPillars": [...], ... },
+  "yearStem": "丙",
+  "natalSihua": [ {"sihua":"禄","star":"天同","palace":"命宫","branch":"子","brightness":"旺"}, ... ],
+  "selfSihua":  [ {"palace":"命宫","branch":"子","stem":"庚","marks":[{"sihua":"忌","star":"天同"}, ...]}, ... ],
+  "laiYin":     { "禄": {"star":"天同","landsIn":"命宫","triggeredBy":[{"palace":"财帛","stem":"丙"}]}, ... },
+  "flyingFrom": { "palace":"命宫","stem":"庚","transforms":[{"sihua":"忌","star":"天同","landsIn":"命宫"}, ...] },
+  "flyingInto": { "palace":"命宫","stem":"庚","hits":[{"sihua":"禄","star":"天同","fromPalace":"财帛","fromStem":"丙"}, ...] },
+  "counts": { "selfSihuaPalaces": 3, "selfSihuaMarks": 4, "flyingIntoHits": 9 }
+}
+```
+
+- `natalSihua` must agree palace-for-palace with `ziwei_chart`'s own
+  `stars[].siHua` marks — test section M asserts that cross-check.
+- `laiYin` (来因宫) is the palace whose 宫干 equals the birth-year stem; the
+  gold birth (丙寅年) puts 丙 on 申 = 财帛, so all four transforms trace there.
+- `flyingInto` deliberately excludes the target palace itself — that reading is
+  `flyingFrom` / `selfSihua`, and counting it twice double-counts.
+- Natal structure only. Flow-year / flow-month layers stay in `ziwei_sihua_layers`.
+
+## 中国大陆夏令时 (PRC DST, 1935–1991)
+
+`dst-cn.ts` in the vendored engine is a China-only table of DST windows
+(1935–1948 continuous, 1949–1951, 1974/1975/1979, 1986–1991). Inside a window the
+**clock ran 1 h ahead of standard time**, while 时辰 bands are 2 h wide — so a
+birth near a band edge lands in a different 时辰 and swaps 命宮 / 身宮 / 大限
+wholesale. This is a bigger error than the ≤17 min longitude correction the
+service already applies, and before 2026-12-09 nothing in this service looked at
+it (`CONNECTING.md` listed it as a known gap).
+
+Detection is **by date only** — the engine's rule, deliberately hour-independent.
+Every birth-taking tool now carries `meta.chinaDST`:
+
+```jsonc
+"chinaDST": {
+  "mode": "warn",            // the dst argument you passed (default warn)
+  "detected": true,          // the DATE is inside a window — factual, policy-independent
+  "applied": false,          // did the clock actually move?
+  "span": {"startMonth":4,"startDay":10,"endMonth":9,"endDay":11},
+  "clockBefore": "1988-07-15 12:30",   // only when applied
+  "clockAfter":  "1988-07-15 11:30",   // only when applied
+  "note": "..."
+}
+```
+
+`dst` policy (default `warn`, matching the engine's documented stance):
+
+| value | effect |
+|---|---|
+| `warn` | flag only, never shift. We cannot tell a DST reading from an already-converted standard time, and silently subtracting would rewrite existing historical charts |
+| `subtract` | roll the clock back 1 h through the engine's `clock-adjust.ts` `shiftClock`, then compute. **The only mode that changes the chart.** If the shift would cross midnight the tool errors instead of moving the date — `clock-adjust.ts` is explicit that the engine never changes the date (农历 month length / 闰月 / late-子 day-shift interact) |
+| `off` | suppress the check entirely |
+
+Worked example (Beijing longitude 116.4, 1988 window 4/10–9/11):
+
+```jsonc
+// 11:50 clock — 午時 as reported …
+{"year":1988,"month":7,"day":15,"hour":11,"minute":50,"gender":"male","longitude":116.4}
+// … but 巳時 once converted, with a different fourPillars:
+{"year":1988,"month":7,"day":15,"hour":11,"minute":50,"gender":"male","longitude":116.4,"dst":"subtract"}
+```
+
+The gold anchor birth (1986-12-08) is **outside** the 1986 window (5/4–9/14), so
+every existing gold assertion is unaffected.
+
 ## Tests
 
 ```bash
-bash services/ziwei-mcp/tests/run-tests.sh     # stdio A-G, 9/9 (E = all-tools batch, F = bugfix/feature regression incl. 2026-11-05 unified straddle rule, G = 2026-11-05 deep-fix suite: mirror cross-check, jiFlags, lunarMonth four-path table, bounds, day-shift, ignoredKeys)
+bash services/ziwei-mcp/tests/run-tests.sh     # stdio A-M, 14/14 (E = all-tools batch, F = bugfix/feature regression incl. 2026-11-05 unified straddle rule, G = 2026-11-05 deep-fix suite: mirror cross-check, jiFlags, lunarMonth four-path table, bounds, day-shift, ignoredKeys, H = batch-stats memory resilience, I = patterns, J = school-compare, K = leapMonth across calendar-aware tools, L = 2026-12-09 chinaDST, M = 2026-12-09 flying-sihua)
 bash services/ziwei-mcp/tests/http-tests.sh    # HTTP: auth, protocol, batch, gold, SSE, all tools + 2026-11-04/05 assertions (38)
 ```
 
@@ -314,6 +399,46 @@ person's: `1986-12-08 23:45 male lon 114.2` → effective `1986-12-09`, pillars
 Canonical dated changelog: **[CHANGES.md](CHANGES.md)** (keep-a-changelog
 format, newest first). The per-release notes below are the detailed narrative
 entries.
+
+## Changelog — 2026-12-09 (v0.4.0: China DST + flying-star 四化)
+
+Two capabilities the vendored engine already had and this service did not expose.
+Both are assembled from engine primitives — no new tables, no LLM, no vendor
+edits (the `906bd93` pin stands).
+
+**中国大陆夏令时 (PRC DST, 1935–1991)** — `dst-cn.ts` was vendored but consumed
+by nobody, so every birth inside a DST window was computed from a clock reading
+1 h ahead of standard time while 时辰 bands are 2 h wide: a birth near a band
+edge silently landed in a different 时辰 and swapped 命宮 / 身宮 / 大限. All
+birth-taking tools now return `meta.chinaDST` (`{mode, detected, applied, span,
+clockBefore/clockAfter, note}`) and accept a `dst` argument: `warn` (default —
+flag only, the engine's own stance, because we cannot tell a DST reading from an
+already-converted standard time), `subtract` (roll back 1 h through the engine's
+`clock-adjust.ts` `shiftClock`; errors rather than silently changing the date
+when the shift crosses midnight), or `off`. Detection is by date only, exactly
+the engine's rule. The gold anchor birth (1986-12-08) sits outside the 1986
+window, so no gold assertion moves. See the DST section above.
+
+**`ziwei_flying_sihua` (11th tool)** — 生年四化 landing palaces, 宫干自化,
+来因宫, and 飞宫四化 out of / into any palace, built on `sihua.ts`
+`buildAllSelfSihua` / `findIncomingPalaces` / `getSiHuaByStem`. The engine
+declares `Palace.selfSihua` but never populates it (`algorithm.ts` keeps the
+import commented out), so this was the only gap in the 四化 story;
+`ziwei_sihua_layers` covers the time layers, this covers the natal structure.
+
+**Version** 0.3.2 → **0.4.0** (both transports; `tools/list` returns 11 tools).
+The deferred v0.4.0 hardening from PR #7 was never released, so this branch takes
+the minor bump; that work now lands as 0.5.0.
+
+**Tests** — `run-tests.sh` sections **L** (chinaDST: warn/subtract/off, the 时辰
+boundary case where 午 becomes 巳, span table, midnight-crossing refusal, flag
+carried by every birth-taking tool) and **M** (flying-sihua: landing palaces
+cross-checked against `ziwei_chart`'s own `siHua` marks, 来因宫 = the palace
+carrying the year stem, palace-name spellings, `leapMonth` reaching the flying
+layer, validation). 14/14 PASS locally 2026-12-09. Note: sections F and H each
+contain a `ziwei_batch_stats` census that runs ~108 s here against a 120 s
+subprocess cap — under load it can time out. That is environmental, not a
+regression; a quiet run is green.
 
 ## Changelog — 2026-11-13 (v0.3.2: CI + full test coverage + repo hygiene)
 

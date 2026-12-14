@@ -133,13 +133,14 @@ streamable HTTP；请代换 `<host>` 并从 `.token` 读取 token）：
 }
 ```
 
-## 工具（10 个 —— 格局批次 2026-11-10）
+## 工具（11 个 —— 夏令时 ＋ 飞星四化批次 2026-12-09）
 
 | 工具 | 一句话说明 |
 |---|---|
-| `ziwei_chart` | 由国历出生资料产生完整本命盘 JSON（提供 `longitude` 时套用真太阳时修正） |
+| `ziwei_chart` | 由国历出生资料产生完整本命盘 JSON（提供 `longitude` 时套用真太阳时修正；`meta.chinaDST` 标示中国大陆夏令时窗口） |
 | `ziwei_patterns` | 2026-11-10 新增：格局辨识 ＋ 命宫摘要 —— 41 个通用识别器 ＋《紫微斗数全书》卷一严格格表（定贵／定富／定贫贱，带原书条目号），`patterns[].strict` 区分两族 |
 | `ziwei_sihua_layers` | 四化层级：大限／流年／流月 ＋ 流日／流时（日与时：仅供参考） |
+| `ziwei_flying_sihua` | 2026-12-09 新增：本命盘飞星四化 —— 生年四化落宫、宫干自化、来因宫，以及任一宫飞入／飞出的四化。全部取自引擎原语（`buildAllSelfSihua` / `findIncomingPalaces` / `getSiHuaByStem`），无 LLM |
 | `ziwei_from_city` | 以城市名称（中文或常见英文名）排盘，经 vendored `cities.ts` 解析；明确提供 `longitude` 时以其为准 |
 | `ziwei_solar_lunar` | 双向国历⇄农历转换 ＋ 结果之四柱（1900–2050） |
 | `ziwei_selftest` | 内建黄金标准回归自测 → `{pass, checks[]}`，确定性 |
@@ -304,6 +305,37 @@ bash services/ziwei-mcp/tests/http-tests.sh    # HTTP：auth、protocol、batch�
 
 正式日期式变更记录见 **[CHANGES.md](CHANGES.md)**（Keep a Changelog 格式，最新在上）。
 以下逐段为各版本的详细叙述性记录。
+
+## 变更记录 —— 2026-12-09（v0.4.0：中国大陆夏令时 ＋ 飞星四化）
+
+两项能力都是 vendored 引擎本来就有、而本服务尚未暴露的。两者皆交由引擎原语
+执行 —— 无新表、无 LLM、无 vendor 改动（`906bd93` pin 不变）。
+
+**中国大陆夏令时（1935–1991）** —— `dst-cn.ts` 虽已 vendored 却无人使用，因此落在
+夏令时窗口内的每一个出生日期，都是以比标准时快 1 小时的钟表读数排盘；而时辰
+为 2 小时一档，边界出生会静默落入不同时辰，命宫／身宫／大限整体更换。现在所有
+接收出生资料的工具都会回传 `meta.chinaDST`，并可指定 `dst`：`warn`（预设 ——
+只标示、不换算，与引擎立场一致，因为我们无法判断使用者报的是夏令时读数还是
+已换算的标准时）、`subtract`（以引擎 `clock-adjust.ts` 的 `shiftClock` 将钟表
+回拨 1 小时，是唯一会改变命盘的模式；若回拨会跨过午夜则直接报错，不自行改日期）、
+`off`（完全忽略此检查）。判定只看日期，与引擎规则相同。黄金锚点出生
+（1986-12-08）落在 1986 年窗口（5/4–9/14）之外，故所有黄金断言不受影响。
+
+**`ziwei_flying_sihua`（第 11 个工具）** —— 本命盘飞星四化：`natalSihua`
+（生年四化与落宫）、`selfSihua`（宫干自化）、`laiYin`（来因宫）、`flyingFrom`
+／`flyingInto`（任一宫飞入／飞出的四化）。全部由 `sihua.ts` 的
+`buildAllSelfSihua` / `findIncomingPalaces` / `getSiHuaByStem` 组装。引擎在
+`types.ts` 宣告了 `Palace.selfSihua` 却从不填入（`algorithm.ts` 该 import 仍被
+注释），因此自化与来因宫对客户端一直是盲区。
+
+**版本** 0.3.2 → **0.4.0**（两条传输皆同；`tools/list` 现返回 11 个工具）。
+PR #7 那批被推迟的 v0.4.0 加固从未发布，故本批次取此 minor 号，该工作日后以
+0.5.0 进版。
+
+**测试** —— `run-tests.sh` 新增 **L**（夏令时：warn/subtract/off、午↔巳 的
+时辰边界案例、窗口表、跨午夜拒绝、所有接收出生资料的工具都带此标示）与
+**M**（飞星四化：落宫与 `ziwei_chart` 自身 `siHua` 标记交叉验证、来因宫＝年干
+所在宫、宫名拼法、`leapMonth` 会一路影响到飞星层、参数校验）。本機 14/14 PASS。
 
 ## 变更记录 —— 2026-11-13（v0.3.2：CI + 完整测试覆盖 + 仓库治理文件）
 

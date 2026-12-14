@@ -5,6 +5,84 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); dates and
 versions newest first. Version numbers apply to both transports (stdio and
 Streamable HTTP) unless noted.
 
+## 2026-12-09 — v0.4.0 (China DST awareness + flying-star 四化)
+
+### Context — everything here is engine capability, not new logic
+
+Both features delegate to the vendored engine at the `906bd93` pin. No vendor
+edits, no new tables, no LLM: `dst-cn.ts` decides the DST window,
+`clock-adjust.ts` moves the clock, `sihua.ts` supplies every flying-star answer.
+This service only validates arguments, chooses the policy and assembles output.
+
+### Added
+- **中国大陆夏令时 (PRC DST, 1935–1991)** — `dst-cn.ts` was vendored but consumed
+  by nobody, so every birth inside a DST window was computed from a clock reading
+  1 h ahead of standard time. 时辰 bands are 2 h wide, so a birth near a band
+  edge silently landed in a different 时辰 and swapped 命宮 / 身宮 / 大限 — a
+  larger error than the ≤17 min longitude correction this service already
+  applies. `CONNECTING.md` had it listed as a known limitation.
+  - `meta.chinaDST` on every birth-taking tool:
+    `{mode, detected, applied, span?, clockBefore?, clockAfter?, note}`.
+  - `dst` argument (`warn` | `subtract` | `off`, default `warn`) on `ziwei_chart`,
+    `ziwei_patterns`, `ziwei_from_city`, `ziwei_sihua_layers`,
+    `ziwei_compatibility`, `ziwei_school_compare`, `ziwei_render`,
+    `ziwei_flying_sihua`.
+  - `subtract` shifts through the engine's `clockToStandardDelta` + `shiftClock`
+    (so the direction/sign stays in engine hands) and **refuses** a
+    midnight-crossing result instead of inventing a day roll — `clock-adjust.ts`
+    is explicit that the engine never changes the date (农历 month length, 闰月
+    and late-子 day-shift interact).
+  - Detection is date-only, exactly the engine's rule. Default `warn` keeps the
+    engine's documented stance: we cannot tell a DST reading from an
+    already-converted standard time, and silently subtracting would rewrite
+    existing historical charts.
+- **`ziwei_flying_sihua` (11th tool)** — 飞星四化 on the natal chart:
+  `natalSihua` (生年四化 + landing palace + brightness), `selfSihua`
+  (宫干自化), `laiYin` (来因宫), `flyingFrom` (four transforms flown out of one
+  palace, default 命宮) and `flyingInto` (every other palace flying into the
+  target), plus `counts` and bilingual notes. Optional `fromPalace` /
+  `intoPalace` accept the chart's own palace names, the `宫`-suffixed spellings
+  and `事业`/`交友`. Built entirely on `sihua.ts` `buildAllSelfSihua` /
+  `findIncomingPalaces` / `getSiHuaByStem`. The engine declares
+  `Palace.selfSihua` but never populates it (`algorithm.ts` keeps that import
+  commented out), so 自化 / 来因宫 were invisible to clients before.
+- **Tests** — `run-tests.sh` sections **L** (chinaDST) and **M**
+  (flying-sihua), 12 → 14 checks.
+
+### Changed
+- Version unified 0.3.2 → **0.4.0** (both transports; `tools/list` returns 11
+  tools). The deferred v0.4.0 hardening from PR #7 was never released, so this
+  feature batch takes the minor bump; that work now lands as 0.5.0.
+- `ziwei_selftest` unchanged (17 checks) — its gold anchor birth (1986-12-08)
+  falls outside the 1986 window (5/4–9/14), so no gold assertion moves.
+
+### Known caveat surfaced by the new tests
+Sections F and H each contain a `ziwei_batch_stats` census that measures ~108 s
+on the local box against the tool's own 120 s subprocess cap. Under load it can
+time out; a quiet run is green. Pre-existing, unrelated to this release.
+
+### Test results
+
+`run-tests.sh` (A–M): **14/14 PASS** 2026-12-09 — gold `ziwei_chart`
+byte-identical to `tests/gold/chart-1986.json`, default render byte-identical to
+`tests/gold/render-default-1986.svg` (sections B/F gates unchanged).
+
+| Section | Result |
+|---|---|
+| A protocol (11 tools, v0.4.0) | PASS |
+| B reference chart (gold) | PASS |
+| C layers | PASS |
+| D robustness | PASS |
+| E new tools | PASS |
+| F bugfix+feature regression | PASS |
+| G deep-fix + four-path | PASS |
+| H batch-stats memory resilience | PASS |
+| I patterns | PASS |
+| J school-compare | PASS |
+| K leapMonth | PASS |
+| L chinaDST | PASS |
+| M flying-sihua | PASS |
+
 ## 2026-11-13 — v0.3.2 (CI + full test coverage + repo hygiene)
 
 ### Context — PR #7 closed without merge

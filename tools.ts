@@ -31,7 +31,11 @@ import {
   getLiuYueStemIndex,
   getYearStemIndex,
   getYearBranchIndex,
+  buildAllSelfSihua,
+  findIncomingPalaces,
 } from '../../vendor/ziwei-doushu/lib/ziwei/sihua';
+import { isChinaDST, chinaDSTSpan } from '../../vendor/ziwei-doushu/lib/ziwei/dst-cn';
+import { clockToStandardDelta, shiftClock, formatClock } from '../../vendor/ziwei-doushu/lib/ziwei/clock-adjust';
 import { getDaXianIndexForYear, CHILDHOOD_DAXIAN_INDEX, isChildhoodYear } from '../../vendor/ziwei-doushu/lib/ziwei/yunxian-context';
 import { STEMS, BRANCHES } from '../../vendor/ziwei-doushu/lib/ziwei/constants';
 import { Solar, Lunar } from '../../vendor/ziwei-doushu/node_modules/lunar-javascript';
@@ -63,7 +67,7 @@ import { dirname as dirnameOf, join as joinPath } from 'node:path';
 export const SERVER_NAME = 'ziwei-mcp';
 // Stdio reports 0.1.0 (the Phase-1 test suite asserts it); the HTTP daemon
 // overrides to 0.2.0 via dispatch()'s serverVersion option.
-export const SERVER_VERSION = '0.3.2';
+export const SERVER_VERSION = '0.4.0';
 export const DEFAULT_PROTOCOL = '2025-06-18';
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -102,6 +106,70 @@ interface ResolvedBirth {
   dayShiftFromLateZi: number;
   hourBranch: number;
   longitude: number | null;
+  chinaDST: ChinaDstInfo;
+}
+
+// ── 中国大陆夏令时 (PRC civil DST, 1935–1991 windows) ───────────────────────
+//
+// The engine ships dst-cn.ts but nothing in this service consumed it, so every
+// birth inside a DST window was silently computed from a clock reading that ran
+// 1 h ahead of standard time. That is worse than the longitude correction we do
+// apply: 时辰 bands are 2 h wide, so a birth near a band edge can land in a
+// different 时辰 and swap 命宮 / 身宮 / 大限 wholesale (dst-cn.ts header).
+//
+// The engine's own stance — which we keep — is WARN, do not auto-shift: we
+// cannot know whether the caller reported a DST reading or an already-converted
+// standard time, and silently subtracting would rewrite existing historical
+// charts. `dst:"subtract"` is the opt-in escape hatch.
+
+export type ChinaDstMode = 'warn' | 'subtract' | 'off';
+const DST_MODES: readonly string[] = ['warn', 'subtract', 'off'];
+
+/** DST window of the year, or null when that year is not in the XLS_CN table. */
+interface ChinaDstSpan { startMonth: number; startDay: number; endMonth: number; endDay: number }
+
+interface ChinaDstInfo {
+  /** The requested `dst` policy (default `warn`). */
+  mode: ChinaDstMode;
+  /** True when the birth DATE falls inside a PRC DST window (fact, policy-independent). */
+  detected: boolean;
+  /** True when the clock was actually rolled back 1 h before the chart was built. */
+  applied: boolean;
+  span?: ChinaDstSpan;
+  clockBefore?: string;
+  clockAfter?: string;
+  note: string;
+}
+
+function assertDstMode(v: unknown, name = 'dst'): ChinaDstMode {
+  if (v === undefined) return 'warn';
+  if (typeof v !== 'string' || !DST_MODES.includes(v)) {
+    throw new ToolError(`${name} must be "warn" | "subtract" | "off"; received ${JSON.stringify(v)}`);
+  }
+  return v as ChinaDstMode;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+// China's standard offset is UTC+8 by definition (dst-cn.ts is a China-only
+// table), and the DST windows add exactly 60 min on top of it. Feeding both
+// numbers through the engine's clockToStandardDelta keeps the sign/direction of
+// the correction in engine hands — 标准时间 = 钟表 − (actual − std) — rather
+// than hardcoding a subtraction here.
+const CHINA_STD_OFFSET_MIN = 8 * 60;
+const CHINA_DST_EXTRA_MIN = 60;
+
+function chinaDstNote(mode: ChinaDstMode, detected: boolean, applied: boolean): string {
+  if (!detected) {
+    return '中国大陆夏令时窗口 (1935–1991 表) 不含该日期，无需换算。 / This date is outside every PRC DST window in the engine table (1935–1991); no clock correction applies.';
+  }
+  if (applied) {
+    return '中国大陆夏令时生效中，已按 dst:"subtract" 将钟表时间回拨 1 小时后再排盘（平移取自引擎 clock-adjust.ts shiftClock，跨日不自动改日期，会直接报错）。 / PRC DST was in effect on this date: the clock reading was rolled back 1 h (dst:"subtract") before the chart was computed. The shift itself is the engine\'s clock-adjust.ts shiftClock — it never changes the date, so a midnight-crossing result is an error, not a silent day roll. This is the only mode that changes the chart.';
+  }
+  if (mode === 'off') {
+    return '中国大陆夏令时窗口内，但 dst:"off" 已抑制该检查，排盘使用原始钟表时间。 / A PRC DST window covers this date but the check is suppressed (dst:"off"); the raw clock reading was used.';
+  }
+  return '中国大陆夏令时生效中：钟表时间比标准时快 1 小时，而时辰为 2 小时一档，边界出生可能落入不同时辰、进而改变命宮/身宮/大限。默认只提示不换算（与引擎 dst-cn.ts 口径一致，因为无法判断用户报的是夏令时读数还是已换算的标准时）；若报告的是夏令时读数，请以 dst:"subtract" 重排。 / PRC DST was in effect: the clock ran 1 h ahead while 时辰 bands are 2 h wide, so a birth near a band edge can land in a different 时辰 and swap 命宮/身宮/大限. The default warns only — re-run with dst:"subtract" if the time you supplied is a DST reading.';
 }
 
 /**
@@ -115,12 +183,45 @@ function resolveBirth(args: {
   year: number; month: number; day: number; hour: number; minute: number;
   gender: 'male' | 'female'; longitude?: number;
   lateZishi?: 'next-day' | 'current-day';
+  dst?: ChinaDstMode;
 }): ResolvedBirth {
   const { year, month, day, gender } = args;
   const lateZishiRule: 'next-day' | 'current-day' = args.lateZishi ?? 'next-day';
   const h = assertInt(args.hour, 'hour (clock)', 0, 23);
   const m = assertInt(args.minute, 'minute', 0, 59);
   assertDateExists(year, month, day);
+  const dstMode = args.dst ?? 'warn';
+
+  // PRC DST is a CLOCK correction, so it lands before the true-solar-time step
+  // (which itself reads a clock time). Detection is by DATE only — exactly the
+  // engine's dst-cn.ts rule, which deliberately ignores the hour. The shift
+  // itself is the engine's clock-adjust.ts primitive: shiftClock returns null
+  // when the result would cross midnight, and clock-adjust.ts is explicit that
+  // the engine never changes the DATE on its own (农历 month length, 闰月 and
+  // late-zi day-shifting all interact), so we surface that as an error instead
+  // of inventing a day roll-over here.
+  const dstDetected = isChinaDST(year, month, day);
+  const dstSpan = chinaDSTSpan(year) ?? undefined;
+  let cy = year, cm = month, cd = day, ch = h, cmin = m;
+  let dstApplied = false;
+  let dstClockBefore: string | undefined;
+  let dstClockAfter: string | undefined;
+  if (dstDetected && dstMode === 'subtract') {
+    const delta = clockToStandardDelta(CHINA_STD_OFFSET_MIN + CHINA_DST_EXTRA_MIN, CHINA_STD_OFFSET_MIN);
+    const shifted = shiftClock({ clockHour: String(h), clockMinute: String(m) }, delta);
+    if (!shifted) {
+      throw new ToolError(
+        `dst:"subtract" cannot roll ${year}-${month}-${day} ${pad2(h)}:${pad2(m)} back 1 h without crossing midnight, ` +
+        'and clock-adjust.ts deliberately never changes the date (农历 month length / 闰月 / late-zi day-shift interact). ' +
+        'Re-run with the previous calendar day and hour 23, or keep dst:"warn" and convert by hand.',
+      );
+    }
+    ch = Number(shifted.clockHour);
+    cmin = Number(shifted.clockMinute);
+    dstApplied = true;
+    dstClockBefore = `${year}-${pad2(month)}-${pad2(day)} ${pad2(h)}:${pad2(m)}`;
+    dstClockAfter = `${cy}-${pad2(cm)}-${pad2(cd)} ${formatClock(shifted)}`;
+  }
 
   let longitude: number | undefined;
   if (args.longitude !== undefined) {
@@ -134,16 +235,16 @@ function resolveBirth(args: {
   let solar: TrueSolarTimeResult | null = null;
 
   if (longitude !== undefined) {
-    solar = calculateTrueSolarTime({ year, month, day, clockHour: h, clockMinute: m, longitude });
-    if (!solar.dateValid) throw new ToolError(`date is not valid for true-solar-time calculation: ${year}-${month}-${day}`);
+    solar = calculateTrueSolarTime({ year: cy, month: cm, day: cd, clockHour: ch, clockMinute: cmin, longitude });
+    if (!solar.dateValid) throw new ToolError(`date is not valid for true-solar-time calculation: ${cy}-${cm}-${cd}`);
     branch = solar.branch;
     dayShift = resolveZiweiDayOffset(solar, lateZishiRule);
   } else {
-    if (h === 23) { branch = 0; dayShift = lateZishiRule === 'next-day' ? 1 : 0; } // late-zi
-    else branch = Math.floor((h + 1) / 2);
+    if (ch === 23) { branch = 0; dayShift = lateZishiRule === 'next-day' ? 1 : 0; } // late-zi
+    else branch = Math.floor((ch + 1) / 2);
   }
 
-  const d = new Date(Date.UTC(year, month - 1, day));
+  const d = new Date(Date.UTC(cy, cm - 1, cd));
   d.setUTCDate(d.getUTCDate() + dayShift);
 
   const birth: BirthInfo = {
@@ -168,6 +269,14 @@ function resolveBirth(args: {
     dayShiftFromLateZi: dayShift,
     hourBranch: branch,
     longitude: longitude ?? null,
+    chinaDST: {
+      mode: dstMode,
+      detected: dstDetected,
+      applied: dstApplied,
+      ...(dstSpan ? { span: dstSpan } : {}),
+      ...(dstApplied ? { clockBefore: dstClockBefore, clockAfter: dstClockAfter } : {}),
+      note: chinaDstNote(dstMode, dstDetected, dstApplied),
+    },
   };
 }
 
@@ -410,8 +519,9 @@ function toolZiweiChart(args: any): unknown {
     throw new ToolError(`latitude must be a number; received ${JSON.stringify(args.latitude)}`);
   }
   const leapMonth = assertLeapMonth(args.leapMonth);
+  const dst = assertDstMode(args.dst);
 
-  const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude });
+  const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude, dst });
   // latitude: accepted for schema completeness; the engine's correction is
   // longitude + equation of time only (see true-solar-time.ts), so it is inert.
   const chart = buildChart(rb, leapMonth ? { leapMonth } : undefined);
@@ -427,12 +537,14 @@ function toolZiweiChart(args: any): unknown {
         ...(args.longitude !== undefined ? { longitude: args.longitude } : {}),
         ...(args.latitude !== undefined ? { latitude: args.latitude } : {}),
         ...(args.leapMonth !== undefined ? { leapMonth } : {}),
+        ...(args.dst !== undefined ? { dst } : {}),
       },
       effectiveDate: rb.effectiveDate,
       hourBranch: `${rb.hourBranch}(${BRANCHES[rb.hourBranch]})`,
       dayShiftFromLateZi: rb.dayShiftFromLateZi,
       longitude: rb.longitude,
       trueSolarTime: rb.trueSolarTime,
+      chinaDST: rb.chinaDST,
       fourPillars: chart.lunarInfo.fourPillars ?? null,
       fourPillarsLunar: chart.lunarInfo.fourPillarsLunar ?? null,
       ...(leapMonth !== undefined ? { leapMonth } : {}),
@@ -465,8 +577,9 @@ function toolZiweiPatterns(args: any): unknown {
     throw new ToolError(`latitude must be a number; received ${JSON.stringify(args.latitude)}`);
   }
   const leapMonth = assertLeapMonth(args.leapMonth);
+  const dst = assertDstMode(args.dst);
 
-  const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude });
+  const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude, dst });
   const chart = buildChart(rb, leapMonth ? { leapMonth } : undefined);
 
   const detected = detectPatterns(chart);
@@ -510,12 +623,14 @@ function toolZiweiPatterns(args: any): unknown {
         ...(args.longitude !== undefined ? { longitude: args.longitude } : {}),
         ...(args.latitude !== undefined ? { latitude: args.latitude } : {}),
         ...(args.leapMonth !== undefined ? { leapMonth } : {}),
+        ...(args.dst !== undefined ? { dst } : {}),
       },
       effectiveDate: rb.effectiveDate,
       hourBranch: `${rb.hourBranch}(${BRANCHES[rb.hourBranch]})`,
       dayShiftFromLateZi: rb.dayShiftFromLateZi,
       longitude: rb.longitude,
       trueSolarTime: rb.trueSolarTime,
+      chinaDST: rb.chinaDST,
       leapMonth: leapMonth ?? 'split (engine default)',
     },
     mingGong,
@@ -550,6 +665,7 @@ function toolZiweiSihuaLayers(args: any): unknown {
   // solar->lunar month conversion) when only yearWindow is given.
   const repYear = year !== null ? year : ganzhiRepresentativeYear(gw!.stemIndex, gw!.branchIndex);
   const gender = assertGender(args.gender);
+  const dst = assertDstMode(args.dst);
 
   const birth = args.birth;
   if (birth === null || typeof birth !== 'object') throw new ToolError('birth must be an object {year,month,day,hour,minute,longitude?}');
@@ -594,7 +710,7 @@ function toolZiweiSihuaLayers(args: any): unknown {
 
   const rb = resolveBirth({
     year: bYear, month: bMonth, day: bDay, hour: bHour, minute: bMinute,
-    gender, longitude: birth.longitude,
+    gender, longitude: birth.longitude, dst,
   });
   const chart = buildChart(rb);
   const palaceOf = starPalaceMap(chart);
@@ -784,6 +900,7 @@ function toolZiweiSihuaLayers(args: any): unknown {
       birth: { year: bYear, month: bMonth, day: bDay, hour: bHour, minute: bMinute, gender },
       effectiveDate: rb.effectiveDate,
       trueSolarTime: rb.trueSolarTime,
+      chinaDST: rb.chinaDST,
       mingGongBranch: BRANCHES[chart.mingGongBranch],
       wuxingJu: chart.wuxingJuName,
       layers: layersReq,
@@ -863,6 +980,7 @@ function toolZiweiFromCity(args: any): unknown {
   const minute = args.minute === undefined ? 0 : assertInt(args.minute, 'minute', 0, 59);
   const gender = assertGender(args.gender);
   const hour = assertInt(args.hour, 'hour (clock)', 0, 23);
+  const dst = assertDstMode(args.dst);
   if (args.longitude !== undefined && typeof args.longitude !== 'number') {
     throw new ToolError(`longitude must be a number; received ${JSON.stringify(args.longitude)}`);
   }
@@ -885,7 +1003,7 @@ function toolZiweiFromCity(args: any): unknown {
   const longitude: number | undefined = args.longitude !== undefined ? args.longitude : resolved?.longitude;
   if (longitude === undefined) throw new ToolError('either city or longitude is required');
 
-  const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude });
+  const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude, dst });
   const chart = buildChart(rb);
   return {
     meta: {
@@ -896,6 +1014,7 @@ function toolZiweiFromCity(args: any): unknown {
       dayShiftFromLateZi: rb.dayShiftFromLateZi,
       longitude: rb.longitude,
       trueSolarTime: rb.trueSolarTime,
+      chinaDST: rb.chinaDST,
       fourPillars: chart.lunarInfo.fourPillars ?? null,
       fourPillarsLunar: chart.lunarInfo.fourPillarsLunar ?? null,
     },
@@ -1133,10 +1252,11 @@ function toolZiweiCompatibility(args: any): unknown {
     if (p.minute !== undefined) assertInt(p.minute, `${key}.minute`, 0, 59);
     if (p.longitude !== undefined && typeof p.longitude !== 'number') throw new ToolError(`${key}.longitude must be a number`);
   }
+  const dst = assertDstMode(args.dst);
   const side = (p: any) => {
     const rb = resolveBirth({
       year: p.year, month: p.month, day: p.day, hour: p.hour,
-      minute: p.minute ?? 0, gender: p.gender, longitude: p.longitude,
+      minute: p.minute ?? 0, gender: p.gender, longitude: p.longitude, dst,
     });
     const chart = buildChart(rb);
     return { rb, chart, palaceOf: starPalaceMap(chart) };
@@ -1153,6 +1273,7 @@ function toolZiweiCompatibility(args: any): unknown {
     return {
       label,
       effectiveDate: sideObj.rb.effectiveDate,
+      chinaDST: sideObj.rb.chinaDST,
       fourPillars: (chart.lunarInfo.fourPillars ?? []).join('/'),
       mingGong: { branch: BRANCHES[mg.branch], stars: majors(chart, mg.name) },
       fuQiGong: { branch: BRANCHES[fuqi.branch], stars: majors(chart, fuqi.name) },
@@ -1293,7 +1414,7 @@ function toolZiweiCompatibility(args: any): unknown {
   };
 
   return {
-    meta: { a: args.a, b: args.b, method: 'heming-knowledge.ts (倪海厦 + 《全书》) — structured findings only, no invented score' },
+    meta: { a: args.a, b: args.b, dst, method: 'heming-knowledge.ts (倪海厦 + 《全书》) — structured findings only, no invented score' },
     sides: { a: aDesc, b: bDesc },
     daXianCheck,
     findings: {
@@ -1493,6 +1614,7 @@ function toolZiweiSchoolCompare(args: any): unknown {
   const minute = args.minute === undefined ? 0 : assertInt(args.minute, 'minute', 0, 59);
   const gender = assertGender(args.gender);
   const hour = assertInt(args.hour, 'hour (clock)', 0, 23);
+  const dst = assertDstMode(args.dst);
   if (args.longitude !== undefined && typeof args.longitude !== 'number') {
     throw new ToolError(`longitude must be a number; received ${JSON.stringify(args.longitude)}`);
   }
@@ -1510,10 +1632,10 @@ function toolZiweiSchoolCompare(args: any): unknown {
   ];
 
   const results: Record<string, unknown> = {};
-  const baselineRb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude, lateZishi: 'next-day' });
+  const baselineRb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude, lateZishi: 'next-day', dst });
   const baseline = chartDigest(buildChart(baselineRb, { leapMonth: 'split' }));
   for (const v of variants) {
-    const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude, lateZishi: v.lateZishi });
+    const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude, lateZishi: v.lateZishi, dst });
     const digest = chartDigest(buildChart(rb, v.leapMonth ? { leapMonth: v.leapMonth } : undefined));
     const diffs: string[] = [];
     if (digest.effectiveDate !== baseline.effectiveDate) diffs.push(`effectiveDate ${baseline.effectiveDate} → ${digest.effectiveDate}`);
@@ -1529,7 +1651,7 @@ function toolZiweiSchoolCompare(args: any): unknown {
     results[v.id] = { digest, diffFromDefault: diffs };
   }
   return {
-    meta: { input: { year, month, day, clockHour: hour, clockMinute: minute, gender }, comparedVariants: variants.map(v => v.id), baseline: 'lateZishi=next-day + leapMonth=split (engine defaults)' },
+    meta: { input: { year, month, day, clockHour: hour, clockMinute: minute, gender }, comparedVariants: variants.map(v => v.id), baseline: 'lateZishi=next-day + leapMonth=split (engine defaults)', chinaDST: baselineRb.chinaDST },
     note: 'Only lateZishi and leapMonth change this engine\u2019s output; other school-config knobs are UI-layer only.',
     variants: results,
   };
@@ -1551,10 +1673,11 @@ function toolZiweiRender(args: any): unknown {
   const minute = args.minute === undefined ? 0 : assertInt(args.minute, 'minute', 0, 59);
   const gender = assertGender(args.gender);
   const hour = assertInt(args.hour, 'hour (clock)', 0, 23);
+  const dst = assertDstMode(args.dst);
   if (args.longitude !== undefined && typeof args.longitude !== 'number') {
     throw new ToolError(`longitude must be a number; received ${JSON.stringify(args.longitude)}`);
   }
-  const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude });
+  const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude, dst });
   const chart = buildChart(rb);
 
   // FEATURE C (2026-11-04): optional layer overlay ['liunian'] and/or ['daxian'].
@@ -1676,7 +1799,174 @@ function toolZiweiRender(args: any): unknown {
     parts.push(`  <text x="300" y="595" text-anchor="middle" font-size="11" fill="${overlayColor}">${xmlEscape(legend)}</text>`);
   }
   parts.push('</svg>');
-  return { svg: parts.join('\n'), meta: { effectiveDate: rb.effectiveDate, layout: '4x4 grid, center meta — copied from report SVG', overlays: overlays.map(o => o.label) } };
+  return { svg: parts.join('\n'), meta: { effectiveDate: rb.effectiveDate, chinaDST: rb.chinaDST, layout: '4x4 grid, center meta — copied from report SVG', overlays: overlays.map(o => o.label) } };
+}
+
+// ── ziwei_flying_sihua (飞星四化：宫干自化 / 来因宫 / 飞宫出入) ──────────────
+//
+// Why this tool exists: the engine ships the flying-star primitives in
+// sihua.ts (detectSelfSihua / buildAllSelfSihua / findIncomingPalaces) but
+// generateChart never populates Palace.selfSihua (the import is commented out
+// in algorithm.ts), so no existing tool surfaced them. 生年四化 alone is only
+// the natal layer — 飞宫 / 自化 / 来因宫 is where 倪师-style palace analysis
+// actually happens, and it is fully deterministic table math, no LLM.
+
+const PALACE_NAMES = ['命宫', '兄弟', '夫妻', '子女', '财帛', '疾厄', '迁移', '仆役', '官禄', '田宅', '福德', '父母'];
+const PALACE_ALIASES: Record<string, string> = { 交友: '仆役', 事业: '官禄', 部属: '仆役', 伴侣: '夫妻' };
+
+/**
+ * Resolve a palace name to the chart's own naming (2-character, no 宫 suffix;
+ * 命宫 is the one exception). Accepts the 宫-suffixed spellings and the common
+ * synonyms the UI layer uses.
+ */
+function assertPalaceName(v: unknown, argName: string, fallback = '命宫'): string {
+  if (v === undefined) return fallback;
+  if (typeof v !== 'string' || !v.trim()) {
+    throw new ToolError(`${argName} must be a non-empty palace name string; received ${JSON.stringify(v)}`);
+  }
+  const t = v.trim();
+  if (PALACE_NAMES.includes(t)) return t;
+  const stripped = t.length > 2 && t.endsWith('宫') ? t.slice(0, -1) : t;
+  if (PALACE_NAMES.includes(stripped)) return stripped;
+  if (PALACE_ALIASES[stripped]) return PALACE_ALIASES[stripped];
+  throw new ToolError(
+    `${argName}: unknown palace ${JSON.stringify(v)}; use one of ${PALACE_NAMES.join(' | ')} (the 宫 suffix and 事业/交友 spellings are accepted)`,
+  );
+}
+
+const SIHUA_ORDER: Record<string, number> = { 禄: 0, 权: 1, 科: 2, 忌: 3 };
+
+function toolZiweiFlyingSihua(args: any): unknown {
+  if (args === null || typeof args !== 'object') throw new ToolError('arguments must be an object');
+  const year = assertInt(args.year, 'year', 1, 9999);
+  const month = assertInt(args.month, 'month', 1, 12);
+  const day = assertInt(args.day, 'day', 1, 31);
+  const minute = args.minute === undefined ? 0 : assertInt(args.minute, 'minute', 0, 59);
+  const gender = assertGender(args.gender);
+  const hour = assertInt(args.hour, 'hour (clock)', 0, 23);
+  if (args.longitude !== undefined && typeof args.longitude !== 'number') {
+    throw new ToolError(`longitude must be a number; received ${JSON.stringify(args.longitude)}`);
+  }
+  const leapMonth = assertLeapMonth(args.leapMonth);
+  const dst = assertDstMode(args.dst);
+  const fromName = assertPalaceName(args.fromPalace, 'fromPalace');
+  const intoName = assertPalaceName(args.intoPalace ?? args.fromPalace, 'intoPalace');
+
+  const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude: args.longitude, dst });
+  const chart = buildChart(rb, leapMonth ? { leapMonth } : undefined);
+  const palaceOf = starPalaceMap(chart);
+  const yearStemIndex = chart.lunarInfo.yearStem;
+  const natal = getSiHuaByStem(yearStemIndex);
+
+  const byName = (n: string) => chart.palaces.find(p => p.name === n);
+  const starEntry = (star: string) => {
+    const p = byName(palaceOf[star] ?? '');
+    const s = p?.stars.find(ss => ss.name === star);
+    return { palace: p?.name ?? null, branch: p ? BRANCHES[p.branch] : null, brightness: s?.brightnessRaw ?? null };
+  };
+
+  // 1) 生年四化 — the natal layer, with the palace each transform lands in.
+  const natalSihua = SIHUA_KEYS.map(k => ({ sihua: k, star: natal[k], ...starEntry(natal[k]) }));
+
+  // 2) 宫干自化 — a palace's own stem transforming a star that sits IN that
+  //    palace (the "this palace leaks/loses it" reading).
+  const selfMap = buildAllSelfSihua(chart);
+  const selfSihua = Object.keys(selfMap)
+    .map(b => Number(b))
+    .sort((a, b) => a - b)
+    .map(branch => {
+      const p = byName(byNamePalaceForBranch(chart, branch));
+      return {
+        palace: p.name, branch: BRANCHES[p.branch], stem: STEMS[p.stem],
+        marks: selfMap[branch].map(m => ({ sihua: m.siHua, star: m.starName })),
+      };
+    });
+
+  // 3) 来因宫 — the palace whose 宫干 actually triggers each natal transform.
+  const laiYin: Record<string, unknown> = {};
+  for (const k of SIHUA_KEYS) {
+    const star = natal[k];
+    const src = findIncomingPalaces(chart, star, k);
+    laiYin[k] = {
+      star,
+      landsIn: palaceOf[star] ?? null,
+      triggeredBy: src.map(p => ({ palace: p.name, branch: BRANCHES[p.branch], stem: STEMS[p.stem] })),
+    };
+  }
+
+  // 4) 飞宫四化 OUT of one palace (default 命宮) — its 宫干's four transforms.
+  const fp = byName(fromName)!;
+  const fromTh = getSiHuaByStem(fp.stem);
+  const flyingFrom = {
+    palace: fp.name, branch: BRANCHES[fp.branch], stem: STEMS[fp.stem],
+    transforms: SIHUA_KEYS.map(k => ({ sihua: k, star: fromTh[k], landsIn: palaceOf[fromTh[k]] ?? null })),
+  };
+
+  // 5) 飞入 — every OTHER palace whose 宫干 flies a star that lands in `intoPalace`.
+  const ip = byName(intoName)!;
+  const hits: { sihua: string; star: string; fromPalace: string; fromBranch: string; fromStem: string }[] = [];
+  for (const q of chart.palaces) {
+    if (q.name === ip.name) continue; // that is flyingFrom / selfSihua, not 飞入
+    const t = getSiHuaByStem(q.stem);
+    for (const k of SIHUA_KEYS) {
+      if (palaceOf[t[k]] === ip.name) {
+        hits.push({ sihua: k, star: t[k], fromPalace: q.name, fromBranch: BRANCHES[q.branch], fromStem: STEMS[q.stem] });
+      }
+    }
+  }
+  hits.sort((a, b) => SIHUA_ORDER[a.sihua] - SIHUA_ORDER[b.sihua]
+    || chart.palaces.findIndex(p => p.name === a.fromPalace) - chart.palaces.findIndex(p => p.name === b.fromPalace));
+
+  return {
+    meta: {
+      input: { year, month, day, clockHour: hour, clockMinute: minute, gender },
+      rawInput: {
+        year, month, day, hour, minute, gender,
+        ...(args.longitude !== undefined ? { longitude: args.longitude } : {}),
+        ...(args.leapMonth !== undefined ? { leapMonth } : {}),
+        ...(args.dst !== undefined ? { dst } : {}),
+        ...(args.fromPalace !== undefined ? { fromPalace: args.fromPalace } : {}),
+        ...(args.intoPalace !== undefined ? { intoPalace: args.intoPalace } : {}),
+      },
+      effectiveDate: rb.effectiveDate,
+      hourBranch: `${rb.hourBranch}(${BRANCHES[rb.hourBranch]})`,
+      dayShiftFromLateZi: rb.dayShiftFromLateZi,
+      longitude: rb.longitude,
+      trueSolarTime: rb.trueSolarTime,
+      chinaDST: rb.chinaDST,
+      fourPillars: chart.lunarInfo.fourPillars ?? null,
+      mingGongBranch: BRANCHES[chart.mingGongBranch],
+      wuxingJu: chart.wuxingJuName,
+      ...(leapMonth !== undefined ? { leapMonth } : {}),
+    },
+    yearStem: STEMS[yearStemIndex],
+    natalSihua,
+    selfSihua,
+    laiYin,
+    flyingFrom,
+    flyingInto: { palace: ip.name, branch: BRANCHES[ip.branch], stem: STEMS[ip.stem], hits },
+    counts: {
+      selfSihuaPalaces: selfSihua.length,
+      selfSihuaMarks: selfSihua.reduce((n, s) => n + s.marks.length, 0),
+      flyingIntoHits: hits.length,
+    },
+    notes: [
+      'natalSihua = 生年四化 (年干) 与各自落入之宫。/ The natal layer: year-stem transforms and the palace each lands in.',
+      'selfSihua = 宫干自化：本宫宫干化到本宫内之星 (engine buildAllSelfSihua)。/ A palace\'s own stem transforming a star inside that same palace — the classic 出/自化 reading.',
+      'laiYin = 来因宫：真正引动该生年四化的宫干所在宫位 (engine findIncomingPalaces)。/ The palace whose stem actually triggers each natal transform — the root-cause palace.',
+      `flyingFrom = ${fp.name} 宫干飞出的四化及落点。/ The four transforms flown out of the requested palace (default 命宫).`,
+      'flyingInto = 其他宫飞入该宫的四化（不含本宫自身，那属于 flyingFrom / selfSihua）。/ Transforms flown INTO the target palace from every other palace; the palace\'s own stem is excluded.',
+      '飞星四化是本命盘结构运算，不含时间层：流年/流月层请用 ziwei_sihua_layers。/ Natal structure only — flow-year/month layers live in ziwei_sihua_layers.',
+      '全部判定来自引擎原语 (sihua.ts buildAllSelfSihua / findIncomingPalaces / getSiHuaByStem)，本工具只做装配，不另立规则。/ Every judgement is engine table math (buildAllSelfSihua / findIncomingPalaces / getSiHuaByStem); this tool only assembles it.',
+    ],
+  };
+}
+
+/** Chart palace lookup by 地支 branch (buildAllSelfSihua keys by branch index). */
+function byNamePalaceForBranch(chart: ZiweiChart, branch: number): string {
+  const p = chart.palaces.find(pp => pp.branch === branch);
+  if (!p) throw new ToolError(`internal: no palace for branch ${branch}`);
+  return p.name;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1690,6 +1980,18 @@ export interface ToolDef {
   /** May be sync or async (batch_stats spawns its compute child async). */
   handler: (args: any) => unknown | Promise<unknown>;
 }
+
+/** Shared `dst` parameter schema — PRC civil DST (1935–1991) clock handling. */
+const DST_SCHEMA = {
+  type: 'string',
+  enum: ['warn', 'subtract', 'off'],
+  default: 'warn',
+  description:
+    '中国大陆夏令时 (PRC civil DST, 1935–1991) handling. warn = flag it in meta.chinaDST only '
+    + '(default, matches the engine dst-cn.ts convention: never auto-shift, we cannot tell a DST '
+    + 'reading from an already-converted standard time). subtract = roll the clock back 1 h before '
+    + 'computing (changes the chart). off = suppress the check. Outside every window it is a no-op.',
+} as const;
 
 export const TOOLS: ToolDef[] = [
   {
@@ -1710,6 +2012,7 @@ export const TOOLS: ToolDef[] = [
         gender: { type: 'string', enum: ['male', 'female'] },
         longitude: { type: 'number', description: 'Birthplace longitude (degrees East); enables true-solar-time correction' },
         latitude: { type: 'number', description: 'Accepted but inert (engine correction uses longitude + equation of time only)' },
+        dst: DST_SCHEMA,
         leapMonth: { type: 'string', enum: ['split', 'next-month', 'prev-month', 'origin-month'], default: 'split', description: '闰月 (leap month) assignment policy: split = 月中分界 (default, mainstream convention); next-month = 归下月 (倪师派); prev-month = 归上月; origin-month = 归本历年月' },
       },
       required: ['year', 'month', 'day', 'hour', 'minute', 'gender'],
@@ -1738,6 +2041,7 @@ export const TOOLS: ToolDef[] = [
         gender: { type: 'string', enum: ['male', 'female'] },
         longitude: { type: 'number', description: 'Birthplace longitude (degrees East); enables true-solar-time correction' },
         latitude: { type: 'number', description: 'Accepted but inert (engine correction uses longitude + equation of time only)' },
+        dst: DST_SCHEMA,
         leapMonth: { type: 'string', enum: ['split', 'next-month', 'prev-month', 'origin-month'], default: 'split', description: '闰月 (leap month) assignment policy (see ziwei_chart)' },
       },
       required: ['year', 'month', 'day', 'hour', 'minute', 'gender'],
@@ -1789,6 +2093,7 @@ export const TOOLS: ToolDef[] = [
         isLeapMonth: { type: 'boolean', default: false, description: 'True only when lunarMonth names the leap month of `year` (e.g. lunarMonth:2 + isLeapMonth:true for 2023 闰二月). isError when the year has no such leap month.' },
         flowDate: { type: 'object', properties: { year: { type: 'integer' }, month: { type: 'integer' }, day: { type: 'integer' } }, required: ['year', 'month', 'day'], additionalProperties: false, description: 'Solar date of the queried moment (required for liuri/liushi; optional for liuyue — resolves the lunar month by day, pinning leap-month straddles)' },
         flowHour: { type: 'integer', minimum: 0, maximum: 23, description: 'Clock hour of the queried moment (required for liushi)' },
+        dst: DST_SCHEMA,
       },
       required: ['gender', 'birth', 'layers'],
       additionalProperties: false,
@@ -1813,6 +2118,7 @@ export const TOOLS: ToolDef[] = [
         gender: { type: 'string', enum: ['male', 'female'] },
         city: { type: 'string', description: 'Birth city (Chinese or common English name); resolved to longitude via cities.ts' },
         longitude: { type: 'number', description: 'Overrides city lookup when given' },
+        dst: DST_SCHEMA,
       },
       required: ['year', 'month', 'day', 'hour', 'minute', 'gender'],
       additionalProperties: false,
@@ -1838,6 +2144,36 @@ export const TOOLS: ToolDef[] = [
       additionalProperties: false,
     },
     handler: toolZiweiSolarLunar,
+  },
+  {
+    name: 'ziwei_flying_sihua',
+    description:
+      '飞星四化 (flying-star transforms) over a natal chart, deterministic and stateless: '
+      + 'natalSihua (生年四化 + landing palaces), selfSihua (宫干自化 — a palace\'s own stem '
+      + 'transforming a star inside it), laiYin (来因宫 — the palace whose stem actually '
+      + 'triggers each natal transform), flyingFrom (the four transforms flown out of one '
+      + 'palace, default 命宮) and flyingInto (every other palace that flies a star into the '
+      + 'target palace). Same birth params as ziwei_chart (incl. leapMonth / dst / longitude). '
+      + 'Natal structure only — flow-year/month layers live in ziwei_sihua_layers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        year: { type: 'integer', description: 'Solar (Gregorian) birth year' },
+        month: { type: 'integer', minimum: 1, maximum: 12 },
+        day: { type: 'integer', minimum: 1, maximum: 31 },
+        hour: { type: 'integer', minimum: 0, maximum: 23, description: 'Local clock hour (23 = late-zi, chart day advances)' },
+        minute: { type: 'integer', minimum: 0, maximum: 59, default: 0 },
+        gender: { type: 'string', enum: ['male', 'female'] },
+        longitude: { type: 'number', description: 'Birthplace longitude (degrees East); enables true-solar-time correction' },
+        leapMonth: { type: 'string', enum: ['split', 'next-month', 'prev-month', 'origin-month'], default: 'split', description: '闰月 (leap month) assignment policy (see ziwei_chart)' },
+        dst: DST_SCHEMA,
+        fromPalace: { type: 'string', description: 'Palace whose 宫干 flies the four transforms out (default 命宫). Accepts 命宫/兄弟/夫妻/子女/财帛/疾厄/迁移/仆役/官禄/田宅/福德/父母, the 宫-suffixed spellings, and 事业/交友.' },
+        intoPalace: { type: 'string', description: 'Palace that receives the flying transforms (default: same as fromPalace)' },
+      },
+      required: ['year', 'month', 'day', 'hour', 'minute', 'gender'],
+      additionalProperties: false,
+    },
+    handler: toolZiweiFlyingSihua,
   },
   {
     name: 'ziwei_selftest',
@@ -1882,6 +2218,7 @@ export const TOOLS: ToolDef[] = [
           required: ['year', 'month', 'day', 'hour', 'gender'],
           additionalProperties: false,
         },
+        dst: DST_SCHEMA,
       },
       required: ['a', 'b'],
       additionalProperties: false,
@@ -1936,6 +2273,7 @@ export const TOOLS: ToolDef[] = [
         hour: { type: 'integer', minimum: 0, maximum: 23 }, minute: { type: 'integer', minimum: 0, maximum: 59, default: 0 },
         gender: { type: 'string', enum: ['male', 'female'] },
         longitude: { type: 'number' },
+        dst: DST_SCHEMA,
       },
       required: ['year', 'month', 'day', 'hour', 'minute', 'gender'],
       additionalProperties: false,
@@ -1958,6 +2296,7 @@ export const TOOLS: ToolDef[] = [
         hour: { type: 'integer', minimum: 0, maximum: 23 }, minute: { type: 'integer', minimum: 0, maximum: 59, default: 0 },
         gender: { type: 'string', enum: ['male', 'female'] },
         longitude: { type: 'number' },
+        dst: DST_SCHEMA,
         layers: { type: 'array', items: { type: 'string', enum: ['liunian', 'daxian'] }, description: 'Optional flow-layer overlays onto the natal grid (default: none = natal-only)' },
         flowYear: { type: 'integer', minimum: 1, maximum: 9999, description: 'Gregorian year for the liunian overlay (default: current year)' },
       },
