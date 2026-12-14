@@ -17,7 +17,7 @@ EOF
 
 # 1. health without auth
 [ "$(code "$BASE/health")" = 200 ] && ok "health 200 no-auth" || bad "health"
-curl -s "$BASE/health" | grep -q '"status":"ok"' && curl -s "$BASE/health" | grep -q '"version":"0.3.2"' && ok "health body" || bad "health body"
+curl -s "$BASE/health" | grep -q '"status":"ok"' && curl -s "$BASE/health" | grep -q '"version":"0.4.0"' && ok "health body" || bad "health body"
 
 # 2. auth rejection
 [ "$(code -X POST "$BASE/mcp" -H 'Content-Type: application/json' -d '{}')" = 401 ] && ok "no-token 401" || bad "no-token 401"
@@ -25,7 +25,7 @@ curl -s "$BASE/health" | grep -q '"status":"ok"' && curl -s "$BASE/health" | gre
 
 # 3. protocol over HTTP
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}')
-echo "$R" | grep -q '"serverInfo"' && echo "$R" | grep -q '"version":"0.3.2"' && ok "initialize" || bad "initialize"
+echo "$R" | grep -q '"serverInfo"' && echo "$R" | grep -q '"version":"0.4.0"' && ok "initialize" || bad "initialize"
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
 echo "$R" | grep -q ziwei_chart && echo "$R" | grep -q ziwei_sihua_layers && ok "tools/list" || bad "tools/list"
 [ "$(code -X POST "$BASE/mcp" -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]')" = 200 ] && ok "batch 200" || bad "batch"
@@ -86,13 +86,14 @@ kill "$BG" 2>/dev/null; wait "$BG" 2>/dev/null
 R=$(curl -s -X POST "$BASE/mcp" -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -H "Mcp-Session-Id: whatever" -D "$TMPD/hdr3" -d '{"jsonrpc":"2.0","id":1,"method":"ping"}')
 grep -qi 'content-type: application/json' "$TMPD/hdr3" && echo "$R" | grep -q '"result"' && ok "POST with session header = JSON mode" || bad "POST session-header JSON mode"
 
-# 13. tools/list over HTTP shows ALL tools (2026-11-03 all-tools batch)
+# 13. tools/list over HTTP shows ALL tools (2026-11-03 all-tools batch;
+#     ziwei_patterns 2026-11-10 and ziwei_flying_sihua 2026-12-09 added here)
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
 ALL_OK=1
-for t in ziwei_chart ziwei_sihua_layers ziwei_from_city ziwei_solar_lunar ziwei_selftest ziwei_compatibility ziwei_batch_stats ziwei_school_compare ziwei_render; do
+for t in ziwei_chart ziwei_patterns ziwei_sihua_layers ziwei_flying_sihua ziwei_from_city ziwei_solar_lunar ziwei_selftest ziwei_compatibility ziwei_batch_stats ziwei_school_compare ziwei_render; do
   echo "$R" | grep -q "$t" || ALL_OK=0
 done
-[ "$ALL_OK" = 1 ] && ok "tools/list exposes all 9 tools over HTTP" || bad "tools/list missing new tools over HTTP"
+[ "$ALL_OK" = 1 ] && ok "tools/list exposes all 11 tools over HTTP" || bad "tools/list missing new tools over HTTP"
 
 # 14. new tools over HTTP: selftest + from_city + solar_lunar + render + school_compare + batch_stats
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_selftest","arguments":{}}}')
@@ -154,5 +155,19 @@ echo "$R" | grep -q 'isError.*true\|1900' && ok "HTTP deepfix5c: solar 1850 boun
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1986,"month":12,"day":8,"hour":12,"minute":0,"gender":"male","evil":"x"}}}')
 echo "$R" | grep -q 'ignoredKeys' && ok "HTTP deepfix5a: ignoredKeys echoed for unknown arg" || bad "HTTP deepfix5a"
 
+
+# ── 2026-12-09 batch: chinaDST flag + ziwei_flying_sihua over HTTP ───────────
+# PRC DST windows (1935-1991) were vendored but unused; every birth-taking tool
+# now returns meta.chinaDST, and dst:"subtract" shifts via clock-adjust.ts.
+R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1988,"month":7,"day":15,"hour":11,"minute":50,"gender":"male","longitude":116.4}}}')
+echo "$R" | grep -q 'chinaDST' && echo "$R" | grep -q 'detected.*true' && ok "HTTP dst: 1988 window birth flagged in meta.chinaDST" || bad "HTTP dst warn flag"
+R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1988,"month":7,"day":15,"hour":11,"minute":50,"gender":"male","longitude":116.4,"dst":"subtract"}}}')
+echo "$R" | grep -q 'applied.*true' && echo "$R" | grep -q '11:50' && ok "HTTP dst: subtract applies and echoes clockBefore/clockAfter" || bad "HTTP dst subtract"
+R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1988,"month":7,"day":15,"hour":0,"minute":30,"gender":"male","dst":"subtract"}}}')
+echo "$R" | grep -q 'crossing midnight' && ok "HTTP dst: midnight crossing refused, never silently day-shifted" || bad "HTTP dst midnight"
+R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2}}}')
+echo "$R" | grep -q 'laiYin' && echo "$R" | grep -q 'selfSihua' && echo "$R" | grep -q 'flyingInto' && ok "HTTP flying: ziwei_flying_sihua returns natalSihua/selfSihua/laiYin/flyingInto" || bad "HTTP flying shape"
+R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_flying_sihua","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2,"fromPalace":"第九宫"}}}')
+echo "$R" | grep -q 'unknown palace' && ok "HTTP flying: unknown palace -> isError" || bad "HTTP flying palace validation"
 echo "──── HTTP: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
