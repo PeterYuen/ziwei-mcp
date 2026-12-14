@@ -270,7 +270,9 @@ No required args. Runs the built-in gold-standard regression internally (the syn
 ```
 
 ### `ziwei_batch_stats`
-Corpus statistics over DETERMINISTICALLY enumerated charts. **Fixed 2026-11-04:** the default census is now day × **all 12 hour-branches** (`hours:"all"`) instead of a locked-noon subspace; stride thinning runs over the day×hour slot space to stay under `maxCharts` (~5000). Pass `hours:[6]` (or legacy `hourBranch`) to reproduce the old noon-only behaviour. NO random sampling — reproducible; NOT population-representative (uniform dates, no birth-rate weighting). Default 1950–2000 run ≈ 25 s (measured 24.9 s / 4968 charts) — safely under the 120 s subprocess limit thanks to the stride cap; an uncapped full census would be ~2.5 min and is not the default.
+Corpus statistics over DETERMINISTICALLY enumerated charts. **Fixed 2026-11-04:** the default census is now day × **all 12 hour-branches** (`hours:"all"`) instead of a locked-noon subspace; stride thinning runs over the day×hour slot space to stay under `maxCharts` (~5000). Pass `hours:[6]` (or legacy `hourBranch`) to reproduce the old noon-only behaviour. NO random sampling — reproducible; NOT population-representative (uniform dates, no birth-rate weighting).
+
+**Budget (2026-12-14):** cost is ~15–25 ms/chart across up to 12 workers, so the ~5000-chart default runs **65–120 s**, not the ≈25 s claimed earlier (that measurement did not hold across machines/load). The census is checked **before** spawning against a 300 s wall-clock budget, overridable via `ZIWEI_MCP_BATCH_TIMEOUT_MS` on the server; a census that cannot fit returns an error naming its chart count, the projected seconds, the `maxCharts` ceiling that would fit, and the dial — it does not spawn and die. The dial is validated: values outside **1000–3600000 ms** are rejected with the accepted range rather than silently falling back to 300 s (an out-of-range value would otherwise read like a working ceiling while disabling the guard). The projection is deliberately about 2× the measured mean, so refusals begin slightly before the real cliff. Results echo `budgetMs` next to `elapsedMs`, plus `chartsSkipped` — slots the engine threw on and the census dropped, which used to vanish silently. If you previously caught the literal string `timed out after 120 s`, that message is now `timed out after <N> s (killed; raise ZIWEI_MCP_BATCH_TIMEOUT_MS to allow longer)`, and the new refusal path is a *pre-spawn* `isError` instead.
 
 **Fixed 2026-11-05 — non-blocking:** the batch child is spawned ASYNC (was a synchronous 120 s `execFileSync`). While a batch runs, `/health` and concurrent tool calls keep answering (<50 ms measured during the full default census). Output contract unchanged. If you relied on the old behaviour “server is busy while batch_stats runs”, note the server is now fully concurrent.
 ```json
@@ -336,7 +338,12 @@ stem **丙** · 祿 天同→命宮 · 權 天機→官禄 · 科 文昌→夫�
 - **China DST (1935–1991) is flagged, not auto-applied** — `meta.chinaDST` on
   every birth-taking tool; pass `dst:"subtract"` to roll the clock back 1 h
   through the engine's `clock-adjust.ts`. See README §中国大陆夏令时.
-- Test suites: `tests/run-tests.sh` (stdio A–G, 9/9 PASS) · `tests/http-tests.sh` (38/38 PASS against the live daemon, incl. SSE).
+- **`ziwei_batch_stats` can run minutes** — the census is budget-checked before
+  spawning against `ZIWEI_MCP_BATCH_TIMEOUT_MS` (server-side, default 300 s). A
+  too-large `maxCharts` is a pre-spawn `isError` naming the ceiling, not a timeout.
+  **Set your client/proxy timeout accordingly:** the POST stays open for the whole
+  census, so a 60 s default client timeout will fire before the server gives up.
+- Test suites: `tests/run-tests.sh` (stdio A–M, 17/17 PASS) · `tests/http-tests.sh` (46/46 PASS against the live daemon, incl. SSE).
 
 ## Changelog — 2026-11-05 07:45 (deep-review fixes — read if you integrate)
 

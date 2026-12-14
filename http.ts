@@ -29,9 +29,12 @@ import { timingSafeEqual, createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { dispatch, SERVER_NAME, type RpcMessage } from './tools';
+import { dispatch, SERVER_NAME, SERVER_VERSION, type RpcMessage } from './tools';
 
-const HTTP_VERSION = '0.4.0';
+// Single source of truth: the version lives in tools.ts so stdio and HTTP cannot
+// drift apart (tests assert 0.4.0 on both transports). Passing it through
+// dispatch() is now a no-op, kept to make the override explicit at the call site.
+const HTTP_VERSION = SERVER_VERSION;
 const HOST = process.env.ZIWEI_MCP_HOST || '0.0.0.0';
 const PORT = Number(process.env.ZIWEI_MCP_PORT || process.env.PORT || 9878);
 const MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB — charts are ~50 KB; guard against junk floods
@@ -196,7 +199,9 @@ async function handlePostMcp(req: IncomingMessage, res: ServerResponse, url: URL
   for (const m of msgs) {
     try {
       // DEEP FIX 2026-11-05: dispatch is async now (batch_stats spawns its
-      // compute child instead of blocking the event loop for up to 120 s).
+      // compute child instead of blocking the event loop). Note for callers: a
+      // large ziwei_batch_stats census can now hold this POST open for minutes
+      // (budget default 300 s), so set your client timeout accordingly.
       responses.push(...await dispatch(m, { serverVersion: HTTP_VERSION }));
     } catch (e: any) {
       responses.push({ jsonrpc: '2.0', id: (m && typeof m.id === 'number' || m && typeof m.id === 'string') ? m.id : null, error: { code: -32603, message: `internal error: ${e?.message ?? e}` } });

@@ -130,6 +130,8 @@ printf '%s\n' \
  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":2025,"month":2,"day":30,"hour":12,"minute":0,"gender":"female"}}}' \
  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"other"}}}' \
  'garbage{' \
+  '"hello"' \
+  '{"jsonrpc":"2.0","id":9,"method":"ping"}' \
  '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ziwei_sihua_layers","arguments":{"year":1986,"gender":"male","birth":{"year":1986,"month":12,"day":8,"hour":23,"minute":45},"layers":["nope"]}}}' \
  '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male"}}}' \
  | "$TSX" "$SRV" > "$TMP/d.out" 2>/dev/null
@@ -147,6 +149,10 @@ if(g(6).result.isError){console.error("valid call after errors failed");process.
 if(!g(6).result.content[0].text.includes("chart")){console.error("recovery call bad");process.exit(1)}
 const parseErr=L.find(x=>x.error&&x.error.code===-32700);
 if(!parseErr){console.error("no parse error for garbage line");process.exit(1)}
+// A bare JSON scalar parses fine, so it is a malformed REQUEST: -32600, not the
+// -32603 "internal error: cannot read properties of …" the missing guard produced.
+const badReq=L.find(x=>x.error&&x.error.code===-32600);
+if(!badReq){console.error("scalar body did not get -32600 invalid request");process.exit(1)}
 ' "$TMP/d.out"; then ok "D robustness: isError + survives + keeps serving"; else bad "D robustness"; fi
 
 # ── E: new tools (2026-11-03 all-tools batch) ────────────────────────────────
@@ -224,7 +230,7 @@ printf '%s\n' \
  '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ziwei_sihua_layers","arguments":{"year":2026,"gender":"male","birth":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"longitude":114.2},"layers":["liuyue"],"month":3}}}' \
  '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ziwei_sihua_layers","arguments":{"year":2026,"gender":"male","birth":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"longitude":114.2},"layers":["liuyue"],"lunarMonth":12}}}' \
  '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2}}}' \
- '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1950,"hours":"all"}}}' \
+ '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1950,"hours":"all","maxCharts":1000}}}' \
  '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1950,"hours":[6]}}}' \
  '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ziwei_sihua_layers","arguments":{"yearWindow":"丙午","gender":"male","birth":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"longitude":114.2},"layers":["liunian"]}}}' \
  '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ziwei_sihua_layers","arguments":{"yearWindow":"甲丑","gender":"male","birth":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"longitude":114.2},"layers":["liunian"]}}}' \
@@ -277,10 +283,14 @@ eq(c7.meta.rawInput.hour===23,"rawInput.hour not 23 (got "+(c7.meta.rawInput&&c7
 eq(c7.meta.rawInput.year===1986&&c7.meta.rawInput.month===12&&c7.meta.rawInput.minute===45&&c7.meta.rawInput.gender==="male","rawInput fields wrong");
 eq(c7.meta.rawInput.longitude===114.2,"rawInput.longitude not 114.2");
 eq(c7.chart.birthInfo.day===9&&c7.chart.birthInfo.hour===0,"birthInfo changed (must stay engine-corrected)");
-// BUG 3: hours:"all" = 12x single-hour census
+// BUG 3: hours:"all" = 12x the single-hour slot space, thinned by stride.
+// maxCharts:1000 keeps this call at ~14 s (stride 5 → 876 charts) instead of
+// the 65-110 s the full 4380-chart census costs; the unthinned census is
+// exercised by section H, which is the place that asserts 4380 itself.
 const n8=R(8).chartsComputed, n9=R(9).chartsComputed;
 eq(n9===365,"single-hour 1950 count not 365 (got "+n9+")");
-eq(n8===365*12,"hours:all 1950 count not 4380 (got "+n8+")");
+eq(n8===876,"hours:all 1950 at maxCharts 1000 not 876 (got "+n8+")");
+eq(/stride 5\b/.test(R(8).samplingRule),"hours:all stride not 5 at maxCharts 1000");
 // FEATURE A: yearWindow ganzhi mode
 let ln=R(10).layers.liunian;
 eq(ln.stem==="丙","yearWindow 丙午 stem not 丙 (got "+ln.stem+")");
@@ -466,15 +476,24 @@ eq([2022,2023,2024,2025,2026,2027,2028].every((y,i)=>R(11+i*3).layers.liuyue.ste
 
 echo "──── A-G: $pass passed, $fail failed"
 
-# ── H: batch-stats memory resilience (2026-11-11) ────────────────────────────
+# ── H: batch-stats memory resilience + time budget (2026-11-11, 2026-12-14) ───
 # The 12-worker batch on a memory-tight box used to oom-kill the child
-# (exit 137) and surface as a 120 s timeout. With the free-memory clamp
-# (batch-stats-worker.mts, ~512 MB/worker) the same call must now complete,
-# report a sane worker count, and stay under the timeout.
+# (exit 137) and surface as a timeout. With the free-memory clamp
+# (batch-stats-worker.mts, ~512 MB/worker) the same call must now complete and
+# report a sane worker count. The census stays at 4380 charts (the shape that
+# originally exposed the OOM) — it is the only place in the suite that runs the
+# full unthinned day×hour enumeration.
+#
+# Second half: the census is checked BEFORE spawning against
+# ZIWEI_MCP_BATCH_TIMEOUT_MS (default 300 s). A census that cannot fit must
+# error with its own arithmetic, not die ~2× the budget later. Measured here:
+# 876 charts 14.1 s, 4380 charts 65.7 s, 8760 charts 109-131 s — the last one
+# straddled the old hardcoded 120 s kill, which is exactly why it moved.
 H="$TMP/h.jsonl"
 printf '%s\n' \
  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1950,"hours":"all"}}}' \
+ '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1970,"maxCharts":20000}}}' \
  | "$TSX" "$SRV" > "$TMP/h.out" 2>/dev/null
 if node -e '
 const fs=require("fs");
@@ -487,9 +506,51 @@ const sum=Object.values(d.distribution).reduce((a,b)=>a+b,0);
 if(sum!==d.chartsComputed){console.error("sum(distribution) "+sum+" != chartsComputed "+d.chartsComputed);process.exit(1)}
 const memBound=Math.max(1,Math.floor(require("os").freemem()/(256*1024*1024)));
 if(!Number.isInteger(d.workers)||d.workers<1||d.workers>12||d.workers>memBound){console.error("workers "+d.workers+" out of bounds [1..12] ∩ [1.."+memBound+"] (free-mem bound)");process.exit(1)}
+if(d.budgetMs!==300000){console.error("budgetMs not the 300000 default (got "+d.budgetMs+")");process.exit(1)}
+if(d.chartsSkipped!==0){console.error("chartsSkipped should be 0 on a clean census (got "+d.chartsSkipped+")");process.exit(1)}
+const g3=L.find(x=>x.id===3);
+if(!g3.result||g3.result.isError!==true){console.error("over-budget census was not refused (isError="+g3.result.isError+")");process.exit(1)}
+const m=g3.result.content[0].text;
+if(!/18408 charts/.test(m)){console.error("refusal does not name the chart count: "+m.slice(0,160));process.exit(1)}
+if(!/ZIWEI_MCP_BATCH_TIMEOUT_MS/.test(m)){console.error("refusal does not name the dial: "+m.slice(0,160));process.exit(1)}
+if(!/Lower maxCharts to <= \d+/.test(m)){console.error("refusal gives no actionable ceiling: "+m.slice(0,160));process.exit(1)}
 process.stdout.write(String(d.workers));
 ' "$TMP/h.out" > "$TMP/h.workers"; then
-  ok "H batch-stats memory resilience: 4380 charts, sum==chartsComputed, workers=$(cat "$TMP/h.workers") (≤ free-mem bound)"; else bad "H batch-stats memory resilience"; fi
+  ok "H batch-stats: 4380 charts, sum==chartsComputed, workers=$(cat "$TMP/h.workers") (≤ free-mem bound), budgetMs echoed, 18408-chart census refused with dial+ceiling"; else bad "H batch-stats memory resilience + budget guard"; fi
+
+# H2: the budget dial itself (2026-12-14). Both halves fail BEFORE the spawn, so
+# they cost no census time. A lowered ceiling must be honoured — the same census
+# H just ran successfully must be refused at 5 s — and an unusable value must be
+# rejected outright, not silently defaulted to 300 s: ZIWEI_MCP_BATCH_TIMEOUT_MS
+# =300000000 would otherwise read like a working ceiling while disabling the
+# guard entirely.
+printf '%s\n' \
+ '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+ '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1950,"hours":"all"}}}' \
+ | ZIWEI_MCP_BATCH_TIMEOUT_MS=5000 "$TSX" "$SRV" > "$TMP/h2a.out" 2>/dev/null
+if node -e '
+const fs=require("fs");
+const L=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
+const g=L.find(x=>x.id===2);
+if(!g||!g.result||g.result.isError!==true){console.error("dial=5000 census was not refused (isError="+(g&&g.result?g.result.isError:"none")+")");process.exit(1)}
+const m=g.result.content[0].text;
+if(!/over the 5 s budget/.test(m)){console.error("refusal does not name the lowered ceiling: "+m.slice(0,160));process.exit(1)}
+' "$TMP/h2a.out"; then
+  ok "H2 budget dial: ZIWEI_MCP_BATCH_TIMEOUT_MS=5000 is honoured (same census the 300 s default accepts)"; else bad "H2 budget dial honoured"; fi
+
+printf '%s\n' \
+ '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+ '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1950,"hours":"all"}}}' \
+ | ZIWEI_MCP_BATCH_TIMEOUT_MS=300000000 "$TSX" "$SRV" > "$TMP/h2b.out" 2>/dev/null
+if node -e '
+const fs=require("fs");
+const L=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
+const g=L.find(x=>x.id===2);
+if(!g||!g.result||g.result.isError!==true){console.error("out-of-range dial was accepted silently (isError="+(g&&g.result?g.result.isError:"none")+")");process.exit(1)}
+const m=g.result.content[0].text;
+if(!/not a number in \[1000, 3600000\]/.test(m)){console.error("out-of-range dial error does not state the accepted range: "+m.slice(0,200));process.exit(1)}
+' "$TMP/h2b.out"; then
+  ok "H2 budget dial: 300000000 rejected with the accepted range instead of silently disabling the guard"; else bad "H2 budget dial validation"; fi
 
 echo "──── A-H: $pass passed, $fail failed"
 

@@ -109,12 +109,29 @@ echo "$R" | grep -q 'current-day' && echo "$R" | grep -q 'diffFromDefault' && ok
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1950,"maxCharts":500}}}')
 echo "$R" | grep -q '木三局\|水二局\|火六局\|土五局\|金四局' && echo "$R" | grep -q 'chartsComputed' && ok "ziwei_batch_stats via HTTP" || bad "ziwei_batch_stats via HTTP"
 
+# 14b. budget guard (2026-12-14): a census that cannot fit ZIWEI_MCP_BATCH_TIMEOUT_MS
+#      must refuse BEFORE spawning, naming its arithmetic and the dial. This is
+#      instant — no worker, no elapsed minutes.
+R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1970,"maxCharts":20000}}}')
+echo "$R" | grep -q '18408 charts' && echo "$R" | grep -q 'ZIWEI_MCP_BATCH_TIMEOUT_MS' && echo "$R" | grep -q 'Lower maxCharts' && ok "HTTP batch budget guard: 18408-chart census refused with dial + ceiling" || bad "HTTP batch budget guard"
+
+# 14c. malformed request: a bare JSON scalar is an invalid REQUEST (-32600), not
+#      an internal error. Before the guard it surfaced as
+#      -32603 "internal error: cannot read properties of …".
+R=$(post "$BASE/mcp" '"hello"')
+echo "$R" | grep -q '\-32600' && echo "$R" | grep -q 'invalid request' && ok "HTTP malformed body: -32600 invalid request, not -32603" || bad "HTTP malformed body -32600"
+
+# 14d. census honesty: a completed batch reports how many slots the engine threw
+#      on instead of dropping them silently (see batch-stats-job.mts catch).
+R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1950,"maxCharts":500}}}')
+echo "$R" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const d=JSON.parse(JSON.parse(s).result.content[0].text);if(d.chartsSkipped!==0)process.exit(1)})' && ok "HTTP batch census reports chartsSkipped (clean sweep = 0)" || bad "HTTP batch chartsSkipped"
+
 
 # 15. bugfix/feature assertions over HTTP (2026-11-04)
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_sihua_layers","arguments":{"year":2026,"gender":"male","birth":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"longitude":114.2},"layers":["liuyue"],"month":1}}}')
 echo "$R" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const j=JSON.parse(JSON.parse(JSON.parse(s).result.content[0].text).layers.liuyue.ganzhiYear?JSON.stringify(JSON.parse(JSON.parse(s).result.content[0].text)):s);const ly=JSON.parse(s).result.content[0].text;const o=JSON.parse(ly).layers.liuyue;if(o.stem!=="戊"||o.ganzhiYear!=="乙巳")process.exit(1)})' && ok "HTTP bug1: 2026-01 liuyue stem 戊 + ganzhiYear 乙巳" || bad "HTTP bug1 2026-01"
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_chart","arguments":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2}}}')
-echo "$R" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const m=JSON.parse(JSON.parse(s).result.content[0].text).meta.rawInput;if(m.day!==8||m.hour!==23)process.exit(1)})' && ok "HTTP bug2: meta.rawInput echoes day 12 / hour 23" || bad "HTTP bug2 rawInput"
+echo "$R" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const m=JSON.parse(JSON.parse(s).result.content[0].text).meta.rawInput;if(m.day!==8||m.hour!==23)process.exit(1)})' && ok "HTTP bug2: meta.rawInput echoes day 8 / hour 23" || bad "HTTP bug2 rawInput"
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_sihua_layers","arguments":{"yearWindow":"丙午","gender":"male","birth":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"longitude":114.2},"layers":["liunian"]}}}')
 echo "$R" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const l=JSON.parse(JSON.parse(s).result.content[0].text).layers.liunian;if(l.stem!=="丙"||l.ganzhiYear!=="丙午"||l.transforms["禄"].star!=="天同")process.exit(1)})' && ok "HTTP featureA: yearWindow 丙午 liunian" || bad "HTTP featureA yearWindow"
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_compatibility","arguments":{"a":{"year":1986,"month":12,"day":8,"hour":23,"minute":45,"gender":"male","longitude":114.2},"b":{"year":1994,"month":6,"day":15,"hour":8,"minute":0,"gender":"female"}}}}')

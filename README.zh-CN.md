@@ -88,7 +88,7 @@ vendor/ziwei-doushu/node_modules/.bin/tsx services/ziwei-mcp/index.ts
 ```bash
 systemctl --user start ziwei-mcp     # 开机自动恢复的 unit（Linger=yes，已 enable）
 journalctl --user -u ziwei-mcp -f    # log（绝不含 token）
-bash services/ziwei-mcp/tests/http-tests.sh   # 对线上 daemon 的 38 项断言
+bash services/ziwei-mcp/tests/http-tests.sh   # 对线上 daemon 的 46 项断言
 ```
 
 - **URL：** `http://<host>:9878/mcp`（LAN 主机请自行代换位址；daemon 绑定 0.0.0.0）。
@@ -96,7 +96,7 @@ bash services/ziwei-mcp/tests/http-tests.sh   # 对线上 daemon 的 38 项断�
   （取 ≥ 9878 的下一个空埠）并在 log 中记录实际 port。
 - **Auth：** `Authorization: Bearer *** services/ziwei-mcp/.token)` 或 `?token=***<t>`
   query param（两者皆可，常数时间比对）。缺少／错误 → **401**。
-- **`GET /health`** — 无需 auth、不含命盘资料：`{"status":"ok","server":"ziwei-mcp","version":"0.3.2"}`。
+- **`GET /health`** — 无需 auth、不含命盘资料：`{"status":"ok","server":"ziwei-mcp","version":"0.4.0"}`。
 - **Transport 模式（Streamable HTTP 规范）：**
   - **JSON 回应模式**（预设）：POST 单一 JSON-RPC 讯息或批次阵列，
     取回 `application/json`（仅通知的 POST 回 202）。
@@ -288,8 +288,8 @@ streamable HTTP；请代换 `<host>` 并从 `.token` 读取 token）：
 ## 测试
 
 ```bash
-bash services/ziwei-mcp/tests/run-tests.sh     # stdio A-G，9/9（E = 全工具批次，F = bugfix/feature 回归含 2026-11-05 统一跨段规则，G = 2026-11-05 深度修正套件：镜射交叉检查、jiFlags、lunarMonth 四路径表、边界、日位移、ignoredKeys）
-bash services/ziwei-mcp/tests/http-tests.sh    # HTTP：auth、protocol、batch、gold、SSE、全部工具 + 2026-11-04/05 断言（38）
+bash services/ziwei-mcp/tests/run-tests.sh     # stdio A-M，17/17（E = 全工具批次，F = bugfix/feature 回归含 2026-11-05 统一跨段规则，G = 2026-11-05 深度修正套件：镜射交叉检查、jiFlags、lunarMonth 四路径表、边界、日位移、ignoredKeys，H = batch-stats 内存韧性 + spawn 前时间预算守卫，I = 格局，J = 流派对比，K = 闰月跨日历感知工具，L = 2026-12-09 中国大陆夏令时，M = 2026-12-09 飞星四化）
+bash services/ziwei-mcp/tests/http-tests.sh    # HTTP：auth、protocol、batch、gold、SSE、全部工具 + 2026-11-04/05 断言 + batch 预算守卫（46）
 ```
 
 黄金基准锚点（全数在 repo 内、自给自足）：`tests/gold/chart-1986.json`
@@ -332,10 +332,24 @@ bash services/ziwei-mcp/tests/http-tests.sh    # HTTP：auth、protocol、batch�
 PR #7 那批被推迟的 v0.4.0 加固从未发布，故本批次取此 minor 号，该工作日后以
 0.5.0 进版。
 
+**`ziwei_batch_stats` 时间预算** —— 原先写死的 120 秒 SIGKILL 是一条悬崖而不
+是余量。实测约每图 15 毫秒（876 图 14.1 秒、4380 图 65.7 秒），但同样 4380 图
+在负载下曾测得约 108 秒 —— 1.6 倍的离散，使预设 `maxCharts: 5000`（约 75–123
+秒）正好压在边界，超过约 8000 图则必然中途被杀。现在 kill 计时器改为可配置
+`ZIWEI_MCP_BATCH_TIMEOUT_MS`（预设 **300 秒**；自 2026-11-05 起 spawn 已是异步，
+放宽上限不影响并发），并在 spawn **之前**检查普查规模，超出预算者直接回传算术
+式而非中途死亡。自动缩小 stride 的方案已被否决：stride 决定哪些时段被计入，
+随负载而变会让结果依赖机器，违反本工具「可重现、非随机抽样」的承诺。结果现
+在会同时回传 `budgetMs` 与 `elapsedMs`。
+
 **测试** —— `run-tests.sh` 新增 **L**（夏令时：warn/subtract/off、午↔巳 的
 时辰边界案例、窗口表、跨午夜拒绝、所有接收出生资料的工具都带此标示）与
 **M**（飞星四化：落宫与 `ziwei_chart` 自身 `siHua` 标记交叉验证、来因宫＝年干
-所在宫、宫名拼法、`leapMonth` 会一路影响到飞星层、参数校验）。本機 14/14 PASS。
+所在宫、宫名拼法、`leapMonth` 会一路影响到飞星层、参数校验）。本機 17/17 PASS
+（2026-12-14）。F 与 H 各含一次 `ziwei_batch_stats` 普查：F 现在走 thin 过的
+876 图（约 14 秒），H 保留完整 4380 图（依负载约 65–110 秒），因为它正是最初
+暴露 OOM 被杀的那种规模。普查会在 spawn 前对照 300 秒预算检查，详见上方
+`ZIWEI_MCP_BATCH_TIMEOUT_MS`。
 
 ## 变更记录 —— 2026-11-13（v0.3.2：CI + 完整测试覆盖 + 仓库治理文件）
 

@@ -36,14 +36,35 @@ for (let s = 0; s < slots; s += stride) {
 
 const jobFile = fileURLToPath(new URL('./batch-stats-job.mts', import.meta.url));
 // Windows fix: the job file self-registers tsx ESM hooks (see batch-stats-job.mts).
-const results = await Promise.all(chunks.map(chunk => new Promise<any>((resolve, reject) => {
+//
+// Promise.allSettled rather than Promise.all: with .all, one worker rejecting
+// rejects the batch while its siblings keep computing to completion, so the
+// process lingers holding nw engine heaps after the caller already got its
+// error. Settling first lets us tear every worker down before propagating.
+const workers = chunks.map(chunk => {
   const w = new Worker(jobFile, { workerData: { items: chunk, gender } });
-  w.on('message', resolve);
-  w.on('error', reject);
-  w.on('exit', code => { if (code !== 0) reject(new Error(`worker exit ${code}`)); });
-})));
+  const p = new Promise<any>((resolve, reject) => {
+    w.on('message', resolve);
+    w.on('error', reject);
+    w.on('exit', code => { if (code !== 0) reject(new Error(`worker exit ${code}`)); });
+  });
+  return { w, p };
+});
+const settled = await Promise.allSettled(workers.map(x => x.p));
+const firstError = settled.find(s => s.status === 'rejected');
+if (firstError) {
+  // Tear down siblings (and any still-alive worker) before rethrowing.
+  await Promise.allSettled(workers.map(x => x.w.terminate()));
+  throw (firstError as PromiseRejectedResult).reason;
+}
+const results = settled.map(s => (s as PromiseFulfilledResult<any>).value);
 
 const total = results.reduce((a: number, r: any) => a + r.n, 0);
+// Slots the engine threw on and the job dropped (see batch-stats-job.mts's
+// catch). Surfaced instead of swallowed so chartsComputed is never silently
+// short of the stride it was asked to walk.
+const skipped = results.reduce((a: number, r: any) => a + (r.skipped ?? 0), 0);
+if (skipped > 0) process.stderr.write(`[batch-stats] ${skipped} of ${total + skipped} slots dropped by engine errors\n`);
 const mingStar: Record<string, number> = {};
 const ju: Record<string, number> = {};
 const sihuaPalace: Record<string, Record<string, number>> = { 禄: {}, 权: {}, 科: {}, 忌: {} };

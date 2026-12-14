@@ -88,7 +88,7 @@ Unknown method → JSON-RPC `-32601`; tool-level validation errors return
 ```bash
 systemctl --user start ziwei-mcp     # boot-resilient unit (Linger=yes, enabled)
 journalctl --user -u ziwei-mcp -f    # logs (token never included)
-bash services/ziwei-mcp/tests/http-tests.sh   # 38 assertions against the live daemon
+bash services/ziwei-mcp/tests/http-tests.sh   # 46 assertions against the live daemon
 ```
 
 - **URL:** `http://<host>:9878/mcp` (LAN hosts: substitute your own address; the daemon binds 0.0.0.0).
@@ -96,7 +96,7 @@ bash services/ziwei-mcp/tests/http-tests.sh   # 38 assertions against the live d
   (next free ≥ 9878) and logs the actual port.
 - **Auth:** `Authorization: Bearer $(cat services/ziwei-mcp/.token)` or `?token=<t>`
   query param (either accepted, constant-time compare). Missing/wrong → **401**.
-- **`GET /health`** — no auth, no chart data: `{"status":"ok","server":"ziwei-mcp","version":"0.3.2"}`.
+- **`GET /health`** — no auth, no chart data: `{"status":"ok","server":"ziwei-mcp","version":"0.4.0"}`.
 - **Transport modes (Streamable HTTP spec):**
   - **JSON response mode** (default): POST a single JSON-RPC message or a batch
     array, get `application/json` back (202 for notification-only posts).
@@ -147,7 +147,7 @@ HTTP instead of `command`; replace `<host>` and read the token from `.token`):
 | `ziwei_solar_lunar` | bidirectional solar⇄lunar conversion + four-pillars for the result (1900–2050) |
 | `ziwei_selftest` | built-in gold-standard regression self-test → `{pass, checks[]}`, deterministic |
 | `ziwei_compatibility` | 合盤 two-person comparison on vendored `heming-knowledge.ts` — structured findings, no invented score |
-| `ziwei_batch_stats` | corpus distributions over DETERMINISTIC day×hour enumeration (`hours:"all"` default since 2026-11-04; no random sampling; not population-representative). Counts are **per-star occurrences**, not per-chart — sum can exceed `chartsComputed`; see note below |
+| `ziwei_batch_stats` | corpus distributions over DETERMINISTIC day×hour enumeration (`hours:"all"` default since 2026-11-04; no random sampling; not population-representative). Counts are **per-star occurrences**, not per-chart — sum can exceed `chartsComputed`; see note below. Census is budget-checked before spawning (`ZIWEI_MCP_BATCH_TIMEOUT_MS`, 300 s default) |
 | `ziwei_school_compare` | same birth under each convention the engine honours (lateZishi × leapMonth) + diff summary |
 | `ziwei_render` | 12-palace grid as pure-string SVG (4×4 + center meta, siHua color-coded) |
 
@@ -381,8 +381,8 @@ every existing gold assertion is unaffected.
 ## Tests
 
 ```bash
-bash services/ziwei-mcp/tests/run-tests.sh     # stdio A-M, 14/14 (E = all-tools batch, F = bugfix/feature regression incl. 2026-11-05 unified straddle rule, G = 2026-11-05 deep-fix suite: mirror cross-check, jiFlags, lunarMonth four-path table, bounds, day-shift, ignoredKeys, H = batch-stats memory resilience, I = patterns, J = school-compare, K = leapMonth across calendar-aware tools, L = 2026-12-09 chinaDST, M = 2026-12-09 flying-sihua)
-bash services/ziwei-mcp/tests/http-tests.sh    # HTTP: auth, protocol, batch, gold, SSE, all tools + 2026-11-04/05 assertions (38)
+bash services/ziwei-mcp/tests/run-tests.sh     # stdio A-M, 17/17 (E = all-tools batch, F = bugfix/feature regression incl. 2026-11-05 unified straddle rule, G = 2026-11-05 deep-fix suite: mirror cross-check, jiFlags, lunarMonth four-path table, bounds, day-shift, ignoredKeys, H = batch-stats memory resilience + pre-spawn time-budget guard, I = patterns, J = school-compare, K = leapMonth across calendar-aware tools, L = 2026-12-09 chinaDST, M = 2026-12-09 flying-sihua)
+bash services/ziwei-mcp/tests/http-tests.sh    # HTTP: auth, protocol, batch, gold, SSE, all tools + 2026-11-04/05 assertions + batch budget guard (46)
 ```
 
 Gold anchors (all in-repo, self-contained): `tests/gold/chart-1986.json` (ziwei_chart
@@ -426,6 +426,35 @@ declares `Palace.selfSihua` but never populates it (`algorithm.ts` keeps the
 import commented out), so this was the only gap in the 四化 story;
 `ziwei_sihua_layers` covers the time layers, this covers the natal structure.
 
+**`ziwei_batch_stats` time budget** — the tool had a hardcoded 120 s SIGKILL that
+sat on a cliff. Measured cost is ~15 ms/chart across 11 workers (876 charts 14.1 s,
+4380 charts 65.7 s), but the same 4380-chart census has been seen at ~108 s under
+load — a 1.6× spread, which put the *default* `maxCharts: 5000` (~75–123 s) right
+on the limit and made any census above ~8000 charts a guaranteed mid-run kill.
+The kill timer is now `ZIWEI_MCP_BATCH_TIMEOUT_MS` (default **300 s**, nothing else
+changed: the spawn has been async since 2026-11-05 so a longer cap costs no
+concurrency), and the census is checked **before** spawning, so an impossible
+request returns the arithmetic instead of dying minutes later:
+
+```
+ziwei_batch_stats: 92040 slots / stride 5 = 18408 charts needs ~515 s at 12 workers
+(~28 ms/chart), over the 300 s budget. Lower maxCharts to <= 10714 or raise
+ZIWEI_MCP_BATCH_TIMEOUT_MS (> 515424).
+```
+
+Auto-shrinking the stride to fit was rejected: stride decides *which* slots get
+counted, so a load-dependent stride would make results machine-dependent and
+contradict the tool's own "reproducible, NOT random sampling" promise. Results now
+echo `budgetMs` next to `elapsedMs`, and `chartsSkipped`, so a caller can see both
+how close a run came to the ceiling and whether the engine dropped any slots.
+The dial is validated rather than silently defaulted: anything outside
+1000–3600000 ms errors with the accepted range, because `300000000` would otherwise
+read like a working ceiling while disabling the guard. The projection behind the
+guard is deliberately about 2× the measured mean (the 4380-chart census measures
+65.7 s against a 131 s projection), so refusals begin slightly before the real
+cliff — the cheaper failure. The tool description's old "<60 s" claim was wrong and
+is corrected.
+
 **Version** 0.3.2 → **0.4.0** (both transports; `tools/list` returns 11 tools).
 The deferred v0.4.0 hardening from PR #7 was never released, so this branch takes
 the minor bump; that work now lands as 0.5.0.
@@ -435,10 +464,12 @@ boundary case where 午 becomes 巳, span table, midnight-crossing refusal, flag
 carried by every birth-taking tool) and **M** (flying-sihua: landing palaces
 cross-checked against `ziwei_chart`'s own `siHua` marks, 来因宫 = the palace
 carrying the year stem, palace-name spellings, `leapMonth` reaching the flying
-layer, validation). 14/14 PASS locally 2026-12-09. Note: sections F and H each
-contain a `ziwei_batch_stats` census that runs ~108 s here against a 120 s
-subprocess cap — under load it can time out. That is environmental, not a
-regression; a quiet run is green.
+layer, validation). 17/17 PASS locally 2026-12-14. Sections F and H each contain
+a `ziwei_batch_stats` census; F now runs a thinned 876-chart call (~14 s) and H
+keeps the full 4380-chart census (~65–110 s depending on load) because that is
+the shape that originally exposed the OOM kill. The census is checked against a
+300 s budget before spawning, so a slow box can no longer turn a legitimate
+request into a mid-run SIGKILL — see `ZIWEI_MCP_BATCH_TIMEOUT_MS` below.
 
 ## Changelog — 2026-11-13 (v0.3.2: CI + full test coverage + repo hygiene)
 
@@ -644,6 +675,10 @@ section F):
    The `maxCharts` cap (default 5000) keeps the default 1950–2000 run ≈ 25 s
    (measured 24.9 s, 4968 charts) — well under the 120 s subprocess limit; an
    uncapped full census would be ~2.5 min and is deliberately not the default.
+   *(Superseded 2026-12-14: that measurement did not hold — the same census runs
+   65–110 s depending on load, so the flat 120 s kill was a cliff, not a margin.
+   The cap is now `ZIWEI_MCP_BATCH_TIMEOUT_MS` (300 s) with a pre-spawn check; see
+   the v0.4.0 changelog above.)*
 
 **`ziwei_batch_stats` counting note (2026-11-04):** distribution counts are
 **per-star occurrences, not per-chart** — a chart whose 命宮 holds two main stars
