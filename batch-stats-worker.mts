@@ -6,10 +6,11 @@
  * (node:worker_threads, stdlib only). No randomness, no LLM, no state.
  * Aggregation happens here; per-slice chart math lives in batch-stats-job.mts.
  *
- * args JSON: { y1, y2, gender, hours, startDayOffset, dayCount, stride }
+ * args JSON: { y1, y2, gender, hours, startDayOffset, dayCount, stride, workers }
  *   Enumerates dayCount days × hours.length hour-branches as a flattened
- *   slot space, stepping by `stride`; one chart per slot. Prints one JSON
- *   object to stdout.
+ *   slot space, stepping by `stride`; one chart per slot. `workers` is the
+ *   pool size tools.ts priced the census at; the clamp below can only
+ *   reduce it (memory), never exceed it. Prints one JSON object to stdout.
  */
 import { Worker } from 'node:worker_threads';
 import { availableParallelism, freemem } from 'node:os';
@@ -62,7 +63,10 @@ const results = settled.map(s => (s as PromiseFulfilledResult<any>).value);
 const total = results.reduce((a: number, r: any) => a + r.n, 0);
 // Slots the engine threw on and the job dropped (see batch-stats-job.mts's
 // catch). Surfaced instead of swallowed so chartsComputed is never silently
-// short of the stride it was asked to walk.
+// short of the stride it was asked to walk. It must ride in the stdout
+// payload below, not just stderr: the first cut aggregated it here but never
+// emitted it, so tools.ts read a key that did not exist and chartsSkipped sat
+// at 0 — a census that lost rows still reported "clean".
 const skipped = results.reduce((a: number, r: any) => a + (r.skipped ?? 0), 0);
 if (skipped > 0) process.stderr.write(`[batch-stats] ${skipped} of ${total + skipped} slots dropped by engine errors\n`);
 const mingStar: Record<string, number> = {};
@@ -80,6 +84,7 @@ for (const r of results) {
 process.stdout.write(JSON.stringify({
   ok: true,
   computedCharts: total,
+  chartsSkipped: skipped,
   requestedRange: [y1, y2],
   ms: Date.now() - t0,
   workers: nw,

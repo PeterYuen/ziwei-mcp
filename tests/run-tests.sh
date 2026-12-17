@@ -476,7 +476,7 @@ eq([2022,2023,2024,2025,2026,2027,2028].every((y,i)=>R(11+i*3).layers.liuyue.ste
 
 echo "──── A-G: $pass passed, $fail failed"
 
-# ── H: batch-stats memory resilience + time budget (2026-11-11, 2026-12-14) ───
+# ── H: batch-stats memory resilience + time budget (2026-11-11, 2026-12-14, 2026-12-17) ───
 # The 12-worker batch on a memory-tight box used to oom-kill the child
 # (exit 137) and surface as a timeout. With the free-memory clamp
 # (batch-stats-worker.mts, ~512 MB/worker) the same call must now complete and
@@ -484,17 +484,31 @@ echo "──── A-G: $pass passed, $fail failed"
 # originally exposed the OOM) — it is the only place in the suite that runs the
 # full unthinned day×hour enumeration.
 #
-# Second half: the census is checked BEFORE spawning against
-# ZIWEI_MCP_BATCH_TIMEOUT_MS (default 300 s). A census that cannot fit must
-# error with its own arithmetic, not die ~2× the budget later. Measured here:
-# 876 charts 14.1 s, 4380 charts 65.7 s, 8760 charts 109-131 s — the last one
-# straddled the old hardcoded 120 s kill, which is exactly why it moved.
-H="$TMP/h.jsonl"
+# Second half: the census is checked BEFORE spawning against a wall-clock
+# budget. A census that cannot fit must error with its own arithmetic, not die
+# later. Measured on the dev box: 876 charts 14.1 s, 4380 charts 65.7 s, 8760
+# charts 109-131 s — the last straddled the old hardcoded 120 s kill, which is
+# exactly why it moved.
+#
+# Hardware independence (2026-12-17): the census half runs with the budget dial
+# PINNED to 900 s, so it is accepted (and completes) on every plausible host.
+# Under the default 300 s the guard's worker-count scaling made acceptance
+# core-count dependent — with the old 330 ms constant the census was refused at
+# ≤4 workers (a GitHub-class runner) although it finishes there; with the
+# current 200 ms constant acceptance would still require ≥3 workers. The refusal
+# half runs UNPINNED and is core-count independent by construction: 18408
+# charts are refused at EVERY worker count under the default budget (even 12
+# workers project 18408 × 17 ms = 313 s > 300 s). The budgetMs echo proves the
+# pinned dial reaches the tool; H2 below proves a lowered dial is honoured and
+# garbage values are rejected.
 printf '%s\n' \
  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1950,"hours":"all"}}}' \
- '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1970,"maxCharts":20000}}}' \
- | "$TSX" "$SRV" > "$TMP/h.out" 2>/dev/null
+ | ZIWEI_MCP_BATCH_TIMEOUT_MS=900000 "$TSX" "$SRV" > "$TMP/ha.out" 2>/dev/null
+printf '%s\n' \
+ '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+ '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1970,"maxCharts":20000}}}' \
+ | "$TSX" "$SRV" > "$TMP/hb.out" 2>/dev/null
 if node -e '
 const fs=require("fs");
 const L=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
@@ -506,17 +520,18 @@ const sum=Object.values(d.distribution).reduce((a,b)=>a+b,0);
 if(sum!==d.chartsComputed){console.error("sum(distribution) "+sum+" != chartsComputed "+d.chartsComputed);process.exit(1)}
 const memBound=Math.max(1,Math.floor(require("os").freemem()/(256*1024*1024)));
 if(!Number.isInteger(d.workers)||d.workers<1||d.workers>12||d.workers>memBound){console.error("workers "+d.workers+" out of bounds [1..12] ∩ [1.."+memBound+"] (free-mem bound)");process.exit(1)}
-if(d.budgetMs!==300000){console.error("budgetMs not the 300000 default (got "+d.budgetMs+")");process.exit(1)}
+if(d.budgetMs!==900000){console.error("budgetMs not the pinned 900000 dial (got "+d.budgetMs+")");process.exit(1)}
 if(d.chartsSkipped!==0){console.error("chartsSkipped should be 0 on a clean census (got "+d.chartsSkipped+")");process.exit(1)}
-const g3=L.find(x=>x.id===3);
-if(!g3.result||g3.result.isError!==true){console.error("over-budget census was not refused (isError="+g3.result.isError+")");process.exit(1)}
-const m=g3.result.content[0].text;
+const M=fs.readFileSync(process.argv[2],"utf8").trim().split("\n").map(JSON.parse);
+const r=M.find(x=>x.id===2);
+if(!r.result||r.result.isError!==true){console.error("over-budget census was not refused (isError="+(r.result?r.result.isError:"none")+")");process.exit(1)}
+const m=r.result.content[0].text;
 if(!/18408 charts/.test(m)){console.error("refusal does not name the chart count: "+m.slice(0,160));process.exit(1)}
 if(!/ZIWEI_MCP_BATCH_TIMEOUT_MS/.test(m)){console.error("refusal does not name the dial: "+m.slice(0,160));process.exit(1)}
 if(!/Lower maxCharts to <= \d+/.test(m)){console.error("refusal gives no actionable ceiling: "+m.slice(0,160));process.exit(1)}
 process.stdout.write(String(d.workers));
-' "$TMP/h.out" > "$TMP/h.workers"; then
-  ok "H batch-stats: 4380 charts, sum==chartsComputed, workers=$(cat "$TMP/h.workers") (≤ free-mem bound), budgetMs echoed, 18408-chart census refused with dial+ceiling"; else bad "H batch-stats memory resilience + budget guard"; fi
+' "$TMP/ha.out" "$TMP/hb.out" > "$TMP/h.workers"; then
+  ok "H batch-stats: 4380 charts, sum==chartsComputed, workers=$(cat "$TMP/h.workers") (≤ free-mem bound), chartsSkipped 0, pinned budgetMs echoed; 18408-chart census refused under the default budget with dial+ceiling"; else bad "H batch-stats memory resilience + budget guard"; fi
 
 # H2: the budget dial itself (2026-12-14). Both halves fail BEFORE the spawn, so
 # they cost no census time. A lowered ceiling must be honoured — the same census

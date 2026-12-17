@@ -1505,21 +1505,25 @@ function batchTimeoutMs(): { ms: number; invalid: string | null } {
   }
   return { ms: Math.floor(v), invalid: null };
 }
-// Deliberately conservative. Measured: ~15 ms/chart wall-clock across the full
-// 11-worker pool (876 charts 14.1 s, 4380 charts 65.7 s), i.e. roughly 165 ms of
-// engine CPU per chart. Doubled for safety gives 330 ms CPU/chart, so the honest
-// wall-clock estimate is 330/workers ms/chart — 30 ms/chart at the default pool,
-// but 330 ms/chart on a box the free-memory clamp pushes down to one worker.
-// That scaling matters: without it the guard would under-predict exactly the
-// memory-tight hosts that already have an OOM history here.
+// The honest per-chart engine cost. Measured: ~15 ms/chart wall-clock across the
+// full 11-worker pool (876 charts 14.1 s, 4380 charts 65.7 s), i.e. roughly 165–180 ms
+// of engine CPU per chart (wall × pool ÷ charts, across runs); 200 is the top of
+// that range rounded up with ~10% headroom.
+// Wall-clock scales as CPU/workers (perChartMs below), and that scaling matters:
+// without the division the guard would under-predict exactly the memory-tight hosts
+// that already have an OOM history here.
 //
-// The 2× factor is deliberate and has a cost worth stating: on this box the
-// 4380-chart census measures 65.7 s while estMs says 131 s, so the guard starts
-// refusing censuses that WOULD have finished. Tuning the factor down to the
-// measured mean would move refusals to just past the cliff instead, i.e. the
-// caller pays the full budget before hearing "no". Given the 1.6× load spread
-// observed on identical work, refusing early is the cheaper failure.
-const BATCH_CPU_MS_PER_CHART = 330;
+// History: the first version of this constant was 330 — the back-solved 165 doubled
+// for safety — which stacked a 2× factor on top of a measurement and over-penalised
+// low worker counts. On a 4-worker host (a GitHub-class runner) the 4380-chart census
+// projected 364 s against the 300 s budget and was refused pre-spawn, although the
+// honest projection for the same census is 219 s — inside budget; the DEFAULT
+// ~4968-chart call (1950–2000, maxCharts 5000) projected 412 s and died the same
+// way, so the tool's own default was unusable on ≤4-core machines. With the measured
+// mean, refusals begin at the cliff instead of ~2× before it. A host slower than the
+// measurement box can still out-run the estimate into the kill timer — that is what
+// the budget dial is for, and the refusal message names it.
+const BATCH_CPU_MS_PER_CHART = 200;
 // Same clamp as batch-stats-worker.mts (12 cap, CPU parallelism, ~512 MB/worker
 // free-memory bound). The number is also handed to the child as `workers`, so
 // the worker's own clamp becomes a ceiling on top of it: it can drop to fewer
@@ -1630,6 +1634,14 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
     });
   });
   if (!agg.ok) throw new ToolError('batch-stats worker reported failure');
+  // The worker payload must carry chartsSkipped (batch-stats-worker.mts). The
+  // first cut of this field read `agg.chartsSkipped ?? 0` — a key the worker
+  // never emitted — so it sat at 0 and the census could lose rows silently.
+  // Validate instead of defaulting: a missing key is a payload regression and
+  // must fail loudly, not read as "clean census".
+  if (typeof agg.chartsSkipped !== 'number') {
+    throw new ToolError('batch-stats worker payload missing chartsSkipped (worker/parent version skew?)');
+  }
 
   const distribution = question === 'main-star-in-mingGong-distribution'
     ? agg.mingStar
@@ -1654,7 +1666,8 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
     // Charts whose engine call threw and were dropped by the job's `catch`.
     // Without this the census silently loses rows: chartsComputed would read
     // like a complete sweep of the stride while some slots simply vanished.
-    chartsSkipped: agg.chartsSkipped ?? 0,
+    // Validated as a number right after the payload parse (see above).
+    chartsSkipped: agg.chartsSkipped,
     sumOfCounts: sumOfCounts(distribution),
     elapsedMs: agg.ms,
     // Wall-clock ceiling this census ran inside; elapsedMs/budgetMs tells an
@@ -2357,11 +2370,11 @@ export const TOOLS: ToolDef[] = [
       + 'fully reproducible. NOT population-representative: uniform dates, no birth-rate weighting '
       + '— treat counts as a calendar-space census, not a demographic sample. Cost scales with the '
       + 'worker pool: ~15 ms/chart at the full 11-worker pool (so the ~5000-chart default runs 65–120 s), '
-      + 'rising to ~330 ms/chart if the free-memory clamp leaves one worker. The census is checked BEFORE '
+      + 'rising to ~200 ms/chart if the free-memory clamp leaves one worker. The census is checked BEFORE '
       + 'spawning against a 300 s wall-clock budget (override: ZIWEI_MCP_BATCH_TIMEOUT_MS, accepted range '
       + '1000-3600000 ms; anything else errors instead of silently falling back), so a census that cannot '
       + 'fit fails immediately with its own arithmetic rather than being killed mid-run. The projection is '
-      + 'deliberately about 2x the measured mean, so refusals begin slightly before the real cliff. Full '
+      + 'the measured engine cost (~200 ms/chart CPU) divided by the expected worker pool. Full '
       + '1950–2000 '
       + '× 12 hours is ~224 k slots uncapped, which is why the stride cap is part of the contract.',
     inputSchema: {
@@ -2376,7 +2389,7 @@ export const TOOLS: ToolDef[] = [
           oneOf: [{ type: 'string', enum: ['all'] }, { type: 'array', items: { type: 'integer', minimum: 0, maximum: 11 }, minItems: 1 }],
         },
         hourBranch: { type: 'integer', minimum: 0, maximum: 11, description: 'LEGACY: single fixed branch (equivalent to hours:[n]). Ignored when `hours` is given.' },
-        maxCharts: { type: 'integer', minimum: 100, maximum: 20000, default: 5000, description: 'Chart ceiling for the stride. At the default worker pool the 300 s budget guard refuses above ~10000 charts (the fits-limit is budgetMs / (330 / workers), so a memory-clamped host refuses sooner); raise ZIWEI_MCP_BATCH_TIMEOUT_MS on the server to allow it.' },
+        maxCharts: { type: 'integer', minimum: 100, maximum: 20000, default: 5000, description: 'Chart ceiling for the stride. The 300 s budget guard refuses above budgetMs / (200 / workers) charts — ~17600 at the full 12-worker pool, ~6000 on a 4-worker host, sooner still when the free-memory clamp bites; raise ZIWEI_MCP_BATCH_TIMEOUT_MS on the server to allow more.' },
       },
       required: ['question', 'gender'],
       additionalProperties: false,

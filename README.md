@@ -437,9 +437,9 @@ concurrency), and the census is checked **before** spawning, so an impossible
 request returns the arithmetic instead of dying minutes later:
 
 ```
-ziwei_batch_stats: 92040 slots / stride 5 = 18408 charts needs ~515 s at 12 workers
-(~28 ms/chart), over the 300 s budget. Lower maxCharts to <= 10714 or raise
-ZIWEI_MCP_BATCH_TIMEOUT_MS (> 515424).
+ziwei_batch_stats: 92040 slots / stride 5 = 18408 charts needs ~313 s at 12 workers
+(~17 ms/chart), over the 300 s budget. Lower maxCharts to <= 17647 or raise
+ZIWEI_MCP_BATCH_TIMEOUT_MS (> 312936).
 ```
 
 Auto-shrinking the stride to fit was rejected: stride decides *which* slots get
@@ -450,10 +450,16 @@ how close a run came to the ceiling and whether the engine dropped any slots.
 The dial is validated rather than silently defaulted: anything outside
 1000–3600000 ms errors with the accepted range, because `300000000` would otherwise
 read like a working ceiling while disabling the guard. The projection behind the
-guard is deliberately about 2× the measured mean (the 4380-chart census measures
-65.7 s against a 131 s projection), so refusals begin slightly before the real
-cliff — the cheaper failure. The tool description's old "<60 s" claim was wrong and
-is corrected.
+guard is the measured engine cost (~200 ms CPU/chart, top of the measured range
+plus ~10% headroom) divided by the expected worker pool. Its first version
+stacked a 2× safety factor on a back-solved constant (330 ms/chart), which
+over-penalised low worker counts: on 4-worker hosts the 4380-chart census
+projected 364 s and was refused pre-spawn although the honest projection is
+219 s — inside budget; the default ~4968-chart call projected 412 s and died
+the same way. Refusals now begin at the measured cliff; a host
+slower than the measurement box can still out-run the projection into the kill
+timer, which is what the dial is for. The tool description's old "<60 s" claim
+was wrong and is corrected.
 
 **Version** 0.3.2 → **0.4.0** (both transports; `tools/list` returns 11 tools).
 The deferred v0.4.0 hardening from PR #7 was never released, so this branch takes

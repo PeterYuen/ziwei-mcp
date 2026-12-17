@@ -5,6 +5,62 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); dates and
 versions newest first. Version numbers apply to both transports (stdio and
 Streamable HTTP) unless noted.
 
+## 2026-12-17 — batch guard: honest cost model + chartsSkipped actually plumbed
+
+Pre-merge source review of the 2026-12-14 budget hardening (one pass here, one
+independent pass by the `pi` agent) found two real defects in that change. Both
+were caught by review, not by the suites — the suites passed vacuously or never
+got far enough to notice.
+
+### Fixed
+- **The guard's 2× safety factor refused feasible work.** `BATCH_CPU_MS_PER_CHART`
+  was 330 — the back-solved 165 ms/chart doubled for safety — and the guard
+  divides it by the expected worker pool. On a 4-worker host (a GitHub-class
+  runner) the 4380-chart census projected 364 s against the 300 s budget and was
+  refused pre-spawn although the honest projection is 219 s — inside budget; the
+  DEFAULT ~4968-chart call (1950–2000, `maxCharts: 5000`) projected 412 s and died
+  the same way, so the tool's own default was unusable on ≤4-core machines. This is
+  what turned CI red.
+  The constant is now **200**: the measured 165–180 ms/chart CPU range rounded up
+  with ~10% headroom, so the projection is the honest wall-clock estimate and
+  refusals begin at the cliff. The 2026-12-14 "Changed" note above describes the
+  330/2× design as shipped that day — that is history, not current behaviour. A
+  host slower than the measurement box can still out-run the projection into the
+  kill timer; that is what `ZIWEI_MCP_BATCH_TIMEOUT_MS` is for, and the refusal
+  message names it.
+- **`chartsSkipped` was decorative.** The job counted engine-thrown slots and the
+  worker aggregated them to stderr, but the worker's stdout payload never carried
+  the number; `tools.ts` read a key that did not exist (`agg.chartsSkipped ?? 0`),
+  so the field sat at 0 — a census that lost rows still reported "clean", and both
+  suites' `chartsSkipped === 0` assertions passed vacuously. The payload now
+  carries `chartsSkipped`, and the parent validates it is a number instead of
+  defaulting, so a payload regression fails loudly.
+
+### Changed
+- Test hygiene, because the suite was measuring runner speed instead of behaviour:
+  section H's census now runs with the budget dial **pinned** (900 s) so success is
+  hardware-independent, while its refusal half runs under the **default** budget
+  where 18408 charts are refused at every worker count (even 12 workers project
+  313 s > 300 s) — H is now core-count independent in both directions. The CI
+  HTTP daemon pins `ZIWEI_MCP_BATCH_TIMEOUT_MS=600000` because its non-blocking
+  test (16) fires the full-range default census, which needs ~4–5 min on a 4-vCPU
+  runner; 600 s keeps 14b's refusal intact (it projects ~920 s at 4 workers).
+- Tool description, README and CONNECTING examples updated to the 200 ms model
+  (refusal example at 12 workers: ~17 ms/chart, fits-limit 17647).
+
+### Tests
+Counts unchanged: stdio **17/17** (section H is one assertion covering both the
+pinned-budget census and the default-budget refusal), HTTP **46/46**. Typecheck:
+**parity, not cleanliness** — the same `tsc --noEmit --strict` invocation over the
+five source files reports the same 13 pre-existing errors before and after this
+change (three engine-file `lunar-javascript` declaration gaps, one in `tools.ts`,
+six implicit-`any` parameters, three possibly-`undefined` in `ziwei_render`'s
+helpers). Those pre-date this branch and stem largely from local engine drift:
+the working `vendor/ziwei-doushu` now sits at `51899f9`, not the `80526a9` the
+2026-12-14 entry recorded, so that entry's "tsc clean" claim no longer reproduces
+locally. Aligning the local engine with the CI pin (`906bd93`) remains the open
+item it already is.
+
 ## 2026-12-14 — v0.4.0 follow-up (full source review round + batch budget hardening)
 
 A second, independent review of the whole tree (one pass here, one by the `pi`
