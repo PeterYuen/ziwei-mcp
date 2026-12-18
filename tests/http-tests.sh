@@ -109,9 +109,10 @@ echo "$R" | grep -q 'current-day' && echo "$R" | grep -q 'diffFromDefault' && ok
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1950,"maxCharts":500}}}')
 echo "$R" | grep -q '木三局\|水二局\|火六局\|土五局\|金四局' && echo "$R" | grep -q 'chartsComputed' && ok "ziwei_batch_stats via HTTP" || bad "ziwei_batch_stats via HTTP"
 
-# 14b. budget guard (2026-12-14): a census that cannot fit ZIWEI_MCP_BATCH_TIMEOUT_MS
-#      must refuse BEFORE spawning, naming its arithmetic and the dial. This is
-#      instant — no worker, no elapsed minutes.
+# 14b. budget guard (2026-12-14, relocated 2026-12-18): a census that cannot fit
+#      ZIWEI_MCP_BATCH_TIMEOUT_MS must refuse inside the compute child before any
+#      Worker is created, naming its arithmetic and the dial. No engine heaps, no
+#      elapsed minutes — just one lightweight child boot.
 R=$(post "$BASE/mcp" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ziwei_batch_stats","arguments":{"question":"wuxingJu-distribution","gender":"male","yearFrom":1950,"yearTo":1970,"maxCharts":20000}}}')
 echo "$R" | grep -q '18408 charts' && echo "$R" | grep -q 'ZIWEI_MCP_BATCH_TIMEOUT_MS' && echo "$R" | grep -q 'Lower maxCharts' && ok "HTTP batch budget guard: 18408-chart census refused with dial + ceiling" || bad "HTTP batch budget guard"
 
