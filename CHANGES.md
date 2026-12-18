@@ -5,7 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); dates and
 versions newest first. Version numbers apply to both transports (stdio and
 Streamable HTTP) unless noted.
 
-## 2026-12-18 — engine resource governance moved out of the MCP layer
+## 2026-12-18 — v0.4.1 (engine resource governance moved out of the MCP layer)
 
 **The principle: MCP is MCP.** `tools.ts` is a protocol adapter — it parses
 arguments, spawns the compute child, reaps it, validates the returned payload,
@@ -78,7 +78,7 @@ Unchanged: stdio **17/17**, HTTP **46/46** (section H's census echo + refusal an
 H2's dial validation now flow through the child), `tsc --noEmit` parity with the
 baseline (same 13 pre-existing errors, none new).
 
-
+## 2026-12-17 — v0.4.1 (batch guard: honest cost model + chartsSkipped actually plumbed)
 
 Pre-merge source review of the 2026-12-14 budget hardening (one pass here, one
 independent pass by the `pi` agent) found two real defects in that change. Both
