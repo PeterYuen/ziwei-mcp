@@ -5,7 +5,151 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); dates and
 versions newest first. Version numbers apply to both transports (stdio and
 Streamable HTTP) unless noted.
 
+## 2026-12-17 — batch guard: honest cost model + chartsSkipped actually plumbed
+
+Pre-merge source review of the 2026-12-14 budget hardening (one pass here, one
+independent pass by the `pi` agent) found two real defects in that change. Both
+were caught by review, not by the suites — the suites passed vacuously or never
+got far enough to notice.
+
+### Fixed
+- **The guard's 2× safety factor refused feasible work.** `BATCH_CPU_MS_PER_CHART`
+  was 330 — the back-solved 165 ms/chart doubled for safety — and the guard
+  divides it by the expected worker pool. On a 4-worker host (a GitHub-class
+  runner) the 4380-chart census projected 364 s against the 300 s budget and was
+  refused pre-spawn although the honest projection is 219 s — inside budget; the
+  DEFAULT ~4968-chart call (1950–2000, `maxCharts: 5000`) projected 412 s and died
+  the same way, so the tool's own default was unusable on ≤4-core machines. This is
+  what turned CI red.
+  The constant is now **200**: the measured 165–180 ms/chart CPU range rounded up
+  with ~10% headroom, so the projection is the honest wall-clock estimate and
+  refusals begin at the cliff. The 2026-12-14 "Changed" note above describes the
+  330/2× design as shipped that day — that is history, not current behaviour. A
+  host slower than the measurement box can still out-run the projection into the
+  kill timer; that is what `ZIWEI_MCP_BATCH_TIMEOUT_MS` is for, and the refusal
+  message names it.
+- **`chartsSkipped` was decorative.** The job counted engine-thrown slots and the
+  worker aggregated them to stderr, but the worker's stdout payload never carried
+  the number; `tools.ts` read a key that did not exist (`agg.chartsSkipped ?? 0`),
+  so the field sat at 0 — a census that lost rows still reported "clean", and both
+  suites' `chartsSkipped === 0` assertions passed vacuously. The payload now
+  carries `chartsSkipped`, and the parent validates it is a number instead of
+  defaulting, so a payload regression fails loudly.
+
+### Changed
+- Test hygiene, because the suite was measuring runner speed instead of behaviour:
+  section H's census now runs with the budget dial **pinned** (900 s) so success is
+  hardware-independent, while its refusal half runs under the **default** budget
+  where 18408 charts are refused at every worker count (even 12 workers project
+  313 s > 300 s) — H is now core-count independent in both directions. The CI
+  HTTP daemon pins `ZIWEI_MCP_BATCH_TIMEOUT_MS=600000` because its non-blocking
+  test (16) fires the full-range default census, which needs ~4–5 min on a 4-vCPU
+  runner; 600 s keeps 14b's refusal intact (it projects ~920 s at 4 workers).
+- Tool description, README and CONNECTING examples updated to the 200 ms model
+  (refusal example at 12 workers: ~17 ms/chart, fits-limit 17647).
+
+### Tests
+Counts unchanged: stdio **17/17** (section H is one assertion covering both the
+pinned-budget census and the default-budget refusal), HTTP **46/46**. Typecheck:
+**parity, not cleanliness** — the same `tsc --noEmit --strict` invocation over the
+five source files reports the same 13 pre-existing errors before and after this
+change (three engine-file `lunar-javascript` declaration gaps, one in `tools.ts`,
+six implicit-`any` parameters, three possibly-`undefined` in `ziwei_render`'s
+helpers). Those pre-date this branch and stem largely from local engine drift:
+the working `vendor/ziwei-doushu` now sits at `51899f9`, not the `80526a9` the
+2026-12-14 entry recorded, so that entry's "tsc clean" claim no longer reproduces
+locally. Aligning the local engine with the CI pin (`906bd93`) remains the open
+item it already is.
+
+## 2026-12-14 — v0.4.0 follow-up (full source review round + batch budget hardening)
+
+A second, independent review of the whole tree (one pass here, one by the `pi`
+agent) turned up the defects below. All of them are in this service; the vendored
+engine was not touched.
+
+### Fixed
+- **`ZIWEI_MCP_BATCH_TIMEOUT_MS` is validated, not silently defaulted.** An
+  unparseable or out-of-range value used to fall back to 300 s without saying so.
+  `300000000` — one stray zero — therefore *disabled* the guard while the output
+  still echoed `budgetMs: 300000`, i.e. it looked like a working ceiling. Values
+  outside 1000–3600000 ms now error with the accepted range.
+- **The pre-spawn guard's `Lower maxCharts to <= N` advice was computed with a
+  tautological `Math.min(maxCharts, fits)`.** The guard only fires when
+  `charts > fits` and `charts <= maxCharts`, so `maxCharts > fits` always holds
+  and the `min` could only ever return `fits`. Replaced with `fits` and documented.
+- **The worker pool is now handed to the child instead of re-derived.** The guard
+  and `batch-stats-worker.mts` each read `freemem()` separately; if memory dropped
+  in between, the child could pick *more* workers than the estimate priced and the
+  SIGKILL would fire instead of the clean refusal. The estimate is passed as
+  `workers`, so the child's own clamp is now a ceiling, never a floor.
+- **`batch-stats-job.mts` swallowed engine failures.** `catch { continue }` dropped
+  the slot silently, so `chartsComputed` could understate the census with no
+  signal. Failures are counted and surfaced as `chartsSkipped`, plus a stderr line
+  on a nonzero count.
+- **One failing batch worker left its siblings running.** `Promise.all` rejects as
+  soon as one worker errors, but the others kept computing and holding engine
+  heaps after the caller already had its error. Now `allSettled` + `terminate()`.
+- **Seven `chart.palaces.find(...)!` non-null assertions** became a
+  `requirePalace()` helper. On engine drift they threw a raw `TypeError`, which
+  `dispatch` renders as `internal error: <stack trace>` rather than a readable
+  `isError`.
+- **A non-object JSON-RPC body** (bare scalar or `null`) reached `req.id` and threw
+  a `TypeError`, so both transports answered `-32603 internal error` for what is a
+  malformed *request*. Now `-32600 invalid request` naming what arrived.
+- **`matchedVia: 'cities.ts'` lied** when an explicit `longitude` overrode the city
+  lookup: it described a coordinate the chart never used. Reports
+  `cities.ts (overridden by explicit longitude)`.
+- **Version constants were duplicated.** `http.ts` carried its own `'0.4.0'`
+  literal next to `tools.ts`'s; only the hardcoded greps in both suites kept them
+  aligned. `http.ts` now imports `SERVER_VERSION`.
+- Comments and docs that contradicted the code: the header claimed stdio reports
+  `0.1.0` and HTTP overrides to `0.2.0` (both are 0.4.0); the `ziwei_sihua_layers`
+  description said month-only straddles return "the LATER segment's stem", which
+  the unified mid-month rule implemented two revisions earlier does not do; the
+  palace-name comment claimed a `宮` suffix (verified: all twelve names are bare,
+  `命宫` is `U+5BAB`); `http.ts` still described "up to 120 s" of event-loop
+  blocking; `CONTRIBUTING.md` said "A–K / ten tools"; and the batch description
+  promised `<60 s` and `~370 k slots` against a measured 65–120 s and ~224 k.
+- Dead code: unused `Lunar` import removed from `tools.ts`.
+- Test hygiene: `http-tests.sh` labelled a `meta.rawInput` assertion "echoes day
+  12 / hour 23" while asserting `day === 8`.
+
+### Changed
+- The budget projection's ~2× safety factor is now stated explicitly rather than
+  left implicit: the 4380-chart census measures 65.7 s against a 131 s projection,
+  so refusals begin slightly *before* the real cliff. That is the intended trade —
+  tuning to the measured mean would move refusals to just past it, making the
+  caller pay the whole budget before hearing "no".
+
+### Tests
+`run-tests.sh` 15 → **17** (new **H2**: the dial is honoured at 5 s, and rejected
+out of range), `http-tests.sh` 44 → **46** (new: `-32600` for a malformed body,
+`chartsSkipped` on a clean census). Both suites green: 17/17 and 46/46, and
+`tsc --noEmit` is clean for the first time across all five source files including
+the two batch workers.
+
+### Open, not fixed here
+- **The local `vendor/ziwei-doushu` is not the pinned engine.** CI fetches
+  `906bd93`; the local clone sits at `80526a9` and does not contain the pinned
+  commit at all, so every local "verified" claim is made against newer bytes than
+  CI builds. Checked file by file: every engine module this service imports is
+  byte-identical across the two commits — `sihua.ts`, `dst-cn.ts`,
+  `clock-adjust.ts`, `constants.ts`, `cities.ts`, `lunar-solar.ts`,
+  `heming-knowledge.ts`, `yunxian-context.ts`, `school-config.ts`,
+  `patterns.ts` — with `algorithm.ts` the sole exception, where the delta is the
+  `generateChart` → `birthInfo.longitude` block that is inert for us because we
+  never set `origInput` (we apply the correction ourselves in `resolveBirth`).
+  So nothing is broken today; aligning the two pins is still worth doing before
+  0.5.0 so CI and dev stop testing different trees.
+- `ziwei_render`'s `flowYear` defaults to `new Date().getFullYear()`, so the
+  `liunian` overlay is not deterministic even though the natal chart is. Changing
+  the default is a behaviour change, deferred.
+- `initialize` sent as a notification still gets a response (`id ?? 0`), so an
+  HTTP notification-only POST returns 200 + body instead of 202.
+- `dispatch` echoes back any requested `protocolVersion` without validating it.
+
 ## 2026-12-09 — v0.4.0 (China DST awareness + flying-star 四化)
+
 
 ### Context — everything here is engine capability, not new logic
 
@@ -47,7 +191,26 @@ This service only validates arguments, chooses the policy and assembles output.
   `Palace.selfSihua` but never populates it (`algorithm.ts` keeps that import
   commented out), so 自化 / 来因宫 were invisible to clients before.
 - **Tests** — `run-tests.sh` sections **L** (chinaDST) and **M**
-  (flying-sihua), 12 → 14 checks.
+  (flying-sihua), plus the batch-stats budget checks in **H**; 15 checks total
+  (A–M). *(Superseded 2026-12-14: now 17 with the H2 budget-dial checks.)*
+
+### Fixed
+- **`ziwei_batch_stats` time budget was a cliff, not a margin.** The tool killed
+  its worker at a hardcoded 120 s. Measured cost is ~15 ms/chart across 11
+  workers (876 charts 14.1 s, 4380 charts 65.7 s) but the *same* 4380-chart census
+  has been observed at ~108 s under load — a 1.6× spread that put the default
+  `maxCharts: 5000` (~75–123 s) on the limit and made anything above ~8000 charts
+  a guaranteed mid-run SIGKILL. The kill timer is now
+  `ZIWEI_MCP_BATCH_TIMEOUT_MS` (default **300 s**; the spawn has been async since
+  2026-11-05, so a longer cap costs no concurrency), and the census is checked
+  **before** spawning so an impossible request errors with its own arithmetic
+  instead of dying minutes later. Auto-shrinking the stride to fit was rejected:
+  stride decides *which* slots are counted, so a load-dependent stride would make
+  results machine-dependent and contradict the tool's "reproducible, NOT random
+  sampling" promise. Results echo `budgetMs` next to `elapsedMs`.
+- Test section **F**'s census is thinned to `maxCharts: 1000` (876 charts, ~14 s)
+  because F asserts enumeration *shape*, not throughput; **H** keeps the full
+  4380-chart run since that is the shape that originally exposed the OOM kill.
 
 ### Changed
 - Version unified 0.3.2 → **0.4.0** (both transports; `tools/list` returns 11
@@ -56,14 +219,14 @@ This service only validates arguments, chooses the policy and assembles output.
 - `ziwei_selftest` unchanged (17 checks) — its gold anchor birth (1986-12-08)
   falls outside the 1986 window (5/4–9/14), so no gold assertion moves.
 
-### Known caveat surfaced by the new tests
-Sections F and H each contain a `ziwei_batch_stats` census that measures ~108 s
-on the local box against the tool's own 120 s subprocess cap. Under load it can
-time out; a quiet run is green. Pre-existing, unrelated to this release.
+### Known caveat closed
+The batch-stats census timing that earlier looked like an environmental flake
+(~108 s against a 120 s cap) was a real contract defect and is fixed above; see
+`ZIWEI_MCP_BATCH_TIMEOUT_MS`.
 
 ### Test results
 
-`run-tests.sh` (A–M): **14/14 PASS** 2026-12-09 — gold `ziwei_chart`
+`run-tests.sh` (A–M): **17/17 PASS** 2026-12-14 — gold `ziwei_chart`
 byte-identical to `tests/gold/chart-1986.json`, default render byte-identical to
 `tests/gold/render-default-1986.svg` (sections B/F gates unchanged).
 
@@ -149,7 +312,8 @@ bump, no HTTPS docs.
 | ziwei_chart | gold byte-identity, true-solar, no-longitude inertness, robustness, rawInput/ignoredKeys, leapMonth policy table | A, B, D, F, G, K |
 | ziwei_patterns | detectors, strict 定贵局 fixtures, 空宫借星, validation, leapMonth | **I** (new), A |
 | ziwei_sihua_layers | liunian/liuyue/liuri/liushi/daxian, lichun + straddle rules, yearWindow, four-path agreement table, bounds | C, E, F, G, K |
-| ziwei_batch_stats | census correctness, hours:all, memory clamp, OOM surfacing | E, F, H |
+| ziwei_batch_stats | census correctness, hours:all, memory clamp, OOM surfacing, pre-spawn time-budget guard | E, F, H |
+| ziwei_flying_sihua | natalSihua landing palaces cross-checked against ziwei_chart, selfSihua, 来因宫, palace-name spellings, validation | **M** (new) |
 | ziwei_compatibility | structure, mirror cross-check, jiFlags 夫妻, daXianCheck | E, F, G |
 | ziwei_from_city | EN/zh city resolution, unknown-city suggestions, override, leapMonth ignoredKeys | E, K |
 | ziwei_render | gold SVG byte-identity, 12 labels, liunian overlay | E, F |

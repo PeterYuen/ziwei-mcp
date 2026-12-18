@@ -38,7 +38,7 @@ import { isChinaDST, chinaDSTSpan } from '../../vendor/ziwei-doushu/lib/ziwei/ds
 import { clockToStandardDelta, shiftClock, formatClock } from '../../vendor/ziwei-doushu/lib/ziwei/clock-adjust';
 import { getDaXianIndexForYear, CHILDHOOD_DAXIAN_INDEX, isChildhoodYear } from '../../vendor/ziwei-doushu/lib/ziwei/yunxian-context';
 import { STEMS, BRANCHES } from '../../vendor/ziwei-doushu/lib/ziwei/constants';
-import { Solar, Lunar } from '../../vendor/ziwei-doushu/node_modules/lunar-javascript';
+import { Solar } from '../../vendor/ziwei-doushu/node_modules/lunar-javascript';
 import { PROVINCES } from '../../vendor/ziwei-doushu/lib/ziwei/cities';
 import {
   lunarToSolar,
@@ -60,13 +60,14 @@ import {
 } from '../../vendor/ziwei-doushu/lib/ziwei/heming-knowledge';
 import type { LunarMonthPolicy } from '../../vendor/ziwei-doushu/lib/ziwei/algorithm';
 import { spawn } from 'node:child_process';
-import { freemem } from 'node:os';
+import { freemem, availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname as dirnameOf, join as joinPath } from 'node:path';
 
 export const SERVER_NAME = 'ziwei-mcp';
-// Stdio reports 0.1.0 (the Phase-1 test suite asserts it); the HTTP daemon
-// overrides to 0.2.0 via dispatch()'s serverVersion option.
+// One version constant for both transports: stdio reports it directly, http.ts
+// imports this same value and forwards it to dispatch(), so the two transports
+// cannot drift apart silently (tests assert 0.4.0 on both).
 export const SERVER_VERSION = '0.4.0';
 export const DEFAULT_PROTOCOL = '2025-06-18';
 
@@ -75,6 +76,19 @@ export const DEFAULT_PROTOCOL = '2025-06-18';
 // ────────────────────────────────────────────────────────────────────────────
 
 export class ToolError extends Error {}
+
+/**
+ * Engine-palace accessor. A bare `chart.palaces.find(...)!` throws a raw
+ * TypeError if the engine ever renames or drops a palace, and dispatch()
+ * renders that as `internal error: <stack trace>` rather than a readable
+ * isError result. Every palace lookup goes through here so engine drift shows
+ * up as a clean ToolError naming the palace that vanished.
+ */
+function requirePalace(chart: any, pred: (p: any) => boolean, what: string): any {
+  const p = Array.isArray(chart?.palaces) ? chart.palaces.find(pred) : undefined;
+  if (!p) throw new ToolError(`engine chart has no ${what} palace (vendored engine drift?)`);
+  return p;
+}
 
 function assertInt(v: unknown, name: string, min: number, max: number): number {
   if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > max) {
@@ -595,7 +609,7 @@ function toolZiweiPatterns(args: any): unknown {
     ...(p.conditions !== undefined ? { conditions: p.conditions } : {}),
   }));
 
-  const mingPalace = chart.palaces.find(p => p.branch === chart.mingGongBranch)!;
+  const mingPalace = requirePalace(chart, p => p.branch === chart.mingGongBranch, '命宮 (mingGongBranch)');
   const mainStars = mingPalace.stars.filter(s => s.type === 'major').map(s => s.name);
   const summary = getMingGongSummary(chart);
   const mingGong: Record<string, unknown> = {
@@ -986,11 +1000,9 @@ function toolZiweiFromCity(args: any): unknown {
   }
 
   let resolved: CityMatch | null = null;
-  let matchedVia: string | null = null;
   if (args.city !== undefined) {
     if (typeof args.city !== 'string' || !args.city.trim()) throw new ToolError('city must be a non-empty string');
     resolved = resolveCity(args.city);
-    matchedVia = 'cities.ts';
     if (!resolved) {
       const suggestions = allCities().slice(0, 12).map(c => `${c.province.replace(/[省市自治区特别行政区]*$/, '')}·${c.name}`);
       throw new ToolError(
@@ -1002,13 +1014,19 @@ function toolZiweiFromCity(args: any): unknown {
   // Explicit longitude wins when both are given (documented override).
   const longitude: number | undefined = args.longitude !== undefined ? args.longitude : resolved?.longitude;
   if (longitude === undefined) throw new ToolError('either city or longitude is required');
+  // matchedVia has to describe the coordinate that was ACTUALLY used. Reporting
+  // 'cities.ts' whenever a city string was passed made it lie in the both-given
+  // case, where cities.ts resolved a value that was then discarded.
+  const via = resolved
+    ? (args.longitude !== undefined ? 'cities.ts (overridden by explicit longitude)' : 'cities.ts')
+    : 'explicit-longitude';
 
   const rb = resolveBirth({ year, month, day, hour, minute, gender, longitude, dst });
   const chart = buildChart(rb);
   return {
     meta: {
       input: { year, month, day, clockHour: hour, clockMinute: minute, gender, city: args.city ?? null },
-      cityResolved: resolved ? { name: resolved.name, province: resolved.province, longitude: resolved.longitude, matchedVia } : { name: null, longitude, matchedVia: 'explicit-longitude' },
+      cityResolved: resolved ? { name: resolved.name, province: resolved.province, longitude: resolved.longitude, matchedVia: via } : { name: null, longitude, matchedVia: via },
       effectiveDate: rb.effectiveDate,
       hourBranch: `${rb.hourBranch}(${BRANCHES[rb.hourBranch]})`,
       dayShiftFromLateZi: rb.dayShiftFromLateZi,
@@ -1101,7 +1119,7 @@ function toolZiweiSelftest(_args: any): unknown {
   // correction, and 命宮 stays in 子 — while being a non-person date.
   const rb = resolveBirth({ year: 1986, month: 12, day: 8, hour: 23, minute: 45, gender: 'male', longitude: 114.2 });
   const chart = buildChart(rb);
-  const mg = chart.palaces.find(p => p.isMingGong)!;
+  const mg = requirePalace(chart, p => p.isMingGong, '命宮 (isMingGong)');
   const mingStar = mg.stars.find(s => s.type === 'major');
   const checks: { name: string; expected: unknown; actual: unknown; ok: boolean }[] = [
     { name: 'effectiveDate', expected: '1986-12-09', actual: rb.effectiveDate, ok: rb.effectiveDate === '1986-12-09' },
@@ -1267,9 +1285,9 @@ function toolZiweiCompatibility(args: any): unknown {
     (chart.palaces.find(p => p.name === palaceName)?.stars ?? []).filter(s => s.type === 'major').map(s => s.name);
   const desc = (sideObj: ReturnType<typeof side>, label: string) => {
     const { chart } = sideObj;
-    const mg = chart.palaces.find(p => p.isMingGong)!;
-    const fuqi = chart.palaces.find(p => p.name === '夫妻')!;
-    const fude = chart.palaces.find(p => p.name === '福德')!;
+    const mg = requirePalace(chart, p => p.isMingGong, '命宮 (isMingGong)');
+    const fuqi = requirePalace(chart, p => p.name === '夫妻', '夫妻');
+    const fude = requirePalace(chart, p => p.name === '福德', '福德');
     return {
       label,
       effectiveDate: sideObj.rb.effectiveDate,
@@ -1314,9 +1332,11 @@ function toolZiweiCompatibility(args: any): unknown {
   for (const [dir, f] of [['A→B', flyAtoB], ['B→A', flyBtoA]] as const) {
     const jiPalace = f.transforms['忌'].palaceInOther;
     if (jiPalace === '命宫') jiFlags.push(`${dir}: ${f.transforms['忌'].star}化忌入对方命宫（自身给对方带来压力）`);
-    // DEEP FIX 2026-11-05: engine palace names carry NO 宮 suffix except 命宮
-    // (夫妻/福德/田宅/官禄/仆役/迁移/疾厄/财帛/子女/兄弟/父母) — the old
-    // '夫妻宫' comparison never matched, making this flag dead. Now '夫妻'.
+    // DEEP FIX 2026-11-05: engine palace names are all bare two-character names
+    // with NO 宮 suffix — 命宫/夫妻/福德/田宅/官禄/仆役/迁移/疾厄/财帛/子女/
+    // 兄弟/父母 (verified against generateChart output 2026-12-14: 命宫 is U+5BAB,
+    // simplified). The old '夫妻宫' comparison never matched, making this flag
+    // dead. Now '夫妻'.
     if (jiPalace === '夫妻') jiFlags.push(`${dir}: ${f.transforms['忌'].star}化忌入对方夫妻宫（带给对方婚姻伤害）`);
   }
 
@@ -1342,7 +1362,7 @@ function toolZiweiCompatibility(args: any): unknown {
   // 夫妻宫 knowledge (STAR_IN_FUQI_GU) + 生年四化落自己夫妻宫 (SIHUA_IN_FUQI_GU).
   const knowledge = (sideObj: ReturnType<typeof side>, label: string) => {
     const chart = sideObj.chart;
-    const fuqi = chart.palaces.find(p => p.name === '夫妻')!;
+    const fuqi = requirePalace(chart, p => p.name === '夫妻', '夫妻');
     const out: { side: string; star: string; summary: string; good: string; bad: string }[] = [];
     for (const s of fuqi.stars.filter(st => st.type === 'major')) {
       const k = (STAR_IN_FUQI_GU as any)[s.name];
@@ -1374,7 +1394,7 @@ function toolZiweiCompatibility(args: any): unknown {
     const idx = chart.currentDaXianIndex;
     const dx = idx >= 0 && idx < chart.daXians.length ? chart.daXians[idx] : null;
     if (!dx) return { index: idx, available: false, ageRange: null, palaceName: null, palaceBranch: null, stem: null, stemIndex: null, transforms: null };
-    const palace = chart.palaces.find(p => p.branch === dx.palaceBranch)!;
+    const palace = requirePalace(chart, p => p.branch === dx.palaceBranch, `大限宮 at branch ${dx.palaceBranch}`);
     return {
       index: idx,
       available: true,
@@ -1447,6 +1467,75 @@ const BATCH_STATS_QUESTIONS = [
   'wuxingJu-distribution',
 ] as const;
 
+// ── batch wall-clock budget (2026-12-14) ────────────────────────────────────
+// Measured here: ~15 ms/chart across 11 workers (876 → 14.1 s, 1460 → 22.0 s,
+// 4380 → 65.7 s), but the SAME 4380-chart census has been observed at ~108 s
+// under load — a 1.6× spread from machine state, not from the code. The old
+// flat 120 s kill therefore sat on a cliff: the *default* maxCharts=5000 needs
+// ~75-123 s depending on load, and any census above ~8000 charts was a
+// guaranteed `timed out after 120 s (killed)` regardless of what was asked.
+//
+// Two changes: the kill timer is configurable (the spawn is fully async since
+// the DEEP FIX 2026-11-05, so nothing is protected by a short cap), and the
+// census is checked BEFORE spawning so an impossible request errors with its
+// own arithmetic instead of dying 300 s later. Auto-shrinking the stride to fit
+// was rejected: stride decides which slots get counted, so a load-dependent
+// stride would make results machine-dependent and contradict this tool's own
+// "reproducible, NOT random sampling" promise.
+//
+// The dial is validated, not silently defaulted. An out-of-range or unparseable
+// value used to fall back to 300000 without saying so, which is actively
+// misleading: ZIWEI_MCP_BATCH_TIMEOUT_MS=300000000 (an extra zero) would
+// effectively disable the guard while the tool still echoed budgetMs, so the
+// operator would believe a 300 s ceiling was in force.
+const BATCH_TIMEOUT_MS_DEFAULT = 300000;
+const BATCH_TIMEOUT_MS_MIN = 1000;
+const BATCH_TIMEOUT_MS_MAX = 3_600_000; // one hour: past that the answer is a
+// batch job, not a tool call, and a longer ceiling just hides a misconfiguration.
+function batchTimeoutMs(): { ms: number; invalid: string | null } {
+  const raw = process.env.ZIWEI_MCP_BATCH_TIMEOUT_MS;
+  if (raw === undefined || raw === '') return { ms: BATCH_TIMEOUT_MS_DEFAULT, invalid: null };
+  const v = Number(raw);
+  if (!Number.isFinite(v) || v < BATCH_TIMEOUT_MS_MIN || v > BATCH_TIMEOUT_MS_MAX) {
+    return {
+      ms: BATCH_TIMEOUT_MS_DEFAULT,
+      invalid: `ZIWEI_MCP_BATCH_TIMEOUT_MS=${JSON.stringify(raw)} is not a number in `
+        + `[${BATCH_TIMEOUT_MS_MIN}, ${BATCH_TIMEOUT_MS_MAX}] ms — refusing to guess the budget`,
+    };
+  }
+  return { ms: Math.floor(v), invalid: null };
+}
+// The honest per-chart engine cost. Measured: ~15 ms/chart wall-clock across the
+// full 11-worker pool (876 charts 14.1 s, 4380 charts 65.7 s), i.e. roughly 165–180 ms
+// of engine CPU per chart (wall × pool ÷ charts, across runs); 200 is the top of
+// that range rounded up with ~10% headroom.
+// Wall-clock scales as CPU/workers (perChartMs below), and that scaling matters:
+// without the division the guard would under-predict exactly the memory-tight hosts
+// that already have an OOM history here.
+//
+// History: the first version of this constant was 330 — the back-solved 165 doubled
+// for safety — which stacked a 2× factor on top of a measurement and over-penalised
+// low worker counts. On a 4-worker host (a GitHub-class runner) the 4380-chart census
+// projected 364 s against the 300 s budget and was refused pre-spawn, although the
+// honest projection for the same census is 219 s — inside budget; the DEFAULT
+// ~4968-chart call (1950–2000, maxCharts 5000) projected 412 s and died the same
+// way, so the tool's own default was unusable on ≤4-core machines. With the measured
+// mean, refusals begin at the cliff instead of ~2× before it. A host slower than the
+// measurement box can still out-run the estimate into the kill timer — that is what
+// the budget dial is for, and the refusal message names it.
+const BATCH_CPU_MS_PER_CHART = 200;
+// Same clamp as batch-stats-worker.mts (12 cap, CPU parallelism, ~512 MB/worker
+// free-memory bound). The number is also handed to the child as `workers`, so
+// the worker's own clamp becomes a ceiling on top of it: it can drop to fewer
+// workers if memory shrinks between here and there, but it can never exceed
+// what the estimate assumed. Without that handoff the two freemem() reads could
+// disagree in either direction and the SIGKILL would fire instead of this guard.
+function batchWorkersExpected(): number {
+  const par = typeof availableParallelism === 'function' ? availableParallelism() : 8;
+  const memCap = Math.max(1, Math.floor(freemem() / (512 * 1024 * 1024)));
+  return Math.max(1, Math.min(12, par, memCap));
+}
+
 /** Parse the `hours` param: 'all' (default, 12 branches) or int array 0..11. */
 function parseHoursParam(v: unknown): number[] {
   if (v === undefined || v === 'all') return [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
@@ -1460,6 +1549,11 @@ function parseHoursParam(v: unknown): number[] {
 
 async function toolZiweiBatchStats(args: any): Promise<unknown> {
   if (args === null || typeof args !== 'object') throw new ToolError('arguments must be an object');
+  // Validate the budget dial before any work: an unusable override is a
+  // configuration bug, and saying so is cheaper than running a census whose
+  // ceiling nobody agrees on. See BATCH_TIMEOUT_MS_DEFAULT.
+  const { ms: budgetMs, invalid: budgetInvalid } = batchTimeoutMs();
+  if (budgetInvalid) throw new ToolError(budgetInvalid);
   const question = args.question;
   if (!BATCH_STATS_QUESTIONS.includes(question)) {
     throw new ToolError(`question must be one of ${BATCH_STATS_QUESTIONS.join(' | ')}`);
@@ -1480,6 +1574,26 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
   const dayCount = Math.round((Date.UTC(y2, 11, 31) - Date.UTC(y1, 0, 1)) / 86400000) + 1;
   const slots = dayCount * hours.length; // deterministic stride now over day×hour space
   const stride = Math.max(1, Math.ceil(slots / maxCharts));
+  const charts = Math.ceil(slots / stride);
+
+  // Pre-spawn budget check (see BATCH_TIMEOUT_MS_DEFAULT): refuse work that
+  // cannot fit the window instead of paying for the spawn and the elapsed
+  // minutes. `fits` is the only advice that makes sense here: the guard only
+  // fires when charts > fits, and charts <= maxCharts always, so maxCharts > fits
+  // is guaranteed — a Math.min() of the two could only ever return fits.
+  const workers = batchWorkersExpected();
+  const perChartMs = Math.ceil(BATCH_CPU_MS_PER_CHART / workers);
+  const estMs = charts * perChartMs;
+  if (estMs > budgetMs) {
+    const fits = Math.floor(budgetMs / perChartMs);
+    throw new ToolError(
+      `ziwei_batch_stats: ${slots} slots / stride ${stride} = ${charts} charts ` +
+      `needs ~${Math.round(estMs / 1000)} s at ${workers} worker${workers === 1 ? '' : 's'} ` +
+      `(~${perChartMs} ms/chart), over the ${Math.round(budgetMs / 1000)} s budget. ` +
+      `Lower maxCharts to <= ${fits} or raise ` +
+      `ZIWEI_MCP_BATCH_TIMEOUT_MS (> ${Math.round(estMs)}).`,
+    );
+  }
 
   const HERE = dirnameOf(fileURLToPath(import.meta.url));
   // Windows fix: spawn node + tsx CLI entry instead of the POSIX-only
@@ -1487,28 +1601,30 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
   const tsx = joinPath(HERE, '../../vendor/ziwei-doushu/node_modules/tsx/dist/cli.mjs');
   const worker = joinPath(HERE, 'batch-stats-worker.mts');
   // OOM observability (2026-11-11): record free memory before spawn so an
-  // oom-kill (exit 137 / SIGKILL) can name the real cause instead of looking
-  // like a 120 s timeout. The worker itself clamps its thread count to free
+  // oom-kill (exit 137 / SIGKILL) can name the real cause instead of being
+  // mistaken for a timeout. The worker itself clamps its thread count to free
   // memory (see batch-stats-worker.mts).
   const freeAtSpawn = freemem();
   // DEEP FIX 2026-11-05: async spawn instead of execFileSync — the old
   // synchronous 120 s call blocked the whole event loop, so /health and every
-  // concurrent request queued behind the batch. Same contract otherwise:
-  // 120 s kill, stdout collected, worker threads stay inside the child.
+  // concurrent request queued behind the batch. Same contract otherwise, except
+  // the kill timer is now the validated budget dial rather than a hardcoded 120 s.
+  // `workers` is passed down so the child's clamp can only ever reduce, never
+  // exceed, the parallelism this guard priced the census at.
   const agg: any = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [tsx, worker, JSON.stringify({
-      y1, y2, gender, hours, startDayOffset: startOffset, dayCount, stride,
+      y1, y2, gender, hours, startDayOffset: startOffset, dayCount, stride, workers,
     })], { stdio: ['ignore', 'pipe', 'pipe'] });
     let raw = '';
     let err = '';
     let killed = false;
-    const timer = setTimeout(() => { killed = true; child.kill('SIGKILL'); }, 120000);
+    const timer = setTimeout(() => { killed = true; child.kill('SIGKILL'); }, budgetMs);
     child.stdout.on('data', (c: Buffer) => { raw += c; });
     child.stderr.on('data', (c: Buffer) => { err += c; });
     child.on('error', (e) => { clearTimeout(timer); reject(new ToolError(`batch-stats worker failed: ${e?.message ?? e}`)); });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
-      if (killed) return reject(new ToolError('batch-stats worker timed out after 120 s (killed)'));
+      if (killed) return reject(new ToolError(`batch-stats worker timed out after ${Math.round(budgetMs / 1000)} s (killed; raise ZIWEI_MCP_BATCH_TIMEOUT_MS to allow longer)`));
       // OOM kill surfaces as exit 137 (shell convention) or SIGKILL (direct).
       if (code === 137 || (code === null && signal === 'SIGKILL')) {
         return reject(new ToolError(`batch-stats worker killed by SIGKILL (likely OOM — free memory at spawn ~${Math.round(freeAtSpawn / (1024 * 1024))} MB; worker count was clamped, see CHANGES.md v0.3.1)`));
@@ -1518,6 +1634,14 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
     });
   });
   if (!agg.ok) throw new ToolError('batch-stats worker reported failure');
+  // The worker payload must carry chartsSkipped (batch-stats-worker.mts). The
+  // first cut of this field read `agg.chartsSkipped ?? 0` — a key the worker
+  // never emitted — so it sat at 0 and the census could lose rows silently.
+  // Validate instead of defaulting: a missing key is a payload regression and
+  // must fail loudly, not read as "clean census".
+  if (typeof agg.chartsSkipped !== 'number') {
+    throw new ToolError('batch-stats worker payload missing chartsSkipped (worker/parent version skew?)');
+  }
 
   const distribution = question === 'main-star-in-mingGong-distribution'
     ? agg.mingStar
@@ -1528,7 +1652,7 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
   // sum can exceed chartsComputed. Exposed next to chartsComputed so integrators
   // can audit the ratio instead of dividing a count by chartsComputed blindly.
   const sumOfCounts = (d: any): number =>
-    typeof d === 'number' ? d : Object.values(d).reduce((a: number, v: any) => a + sumOfCounts(v), 0);
+    typeof d === 'number' ? d : Object.values(d).reduce<number>((a, v) => a + sumOfCounts(v), 0);
 
   return {
     question,
@@ -1539,8 +1663,16 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
       'NOT random sampling — reproducible; NOT population-representative (uniform dates, no birth-rate weighting).',
     hoursUsed: hours,
     chartsComputed: agg.computedCharts,
+    // Charts whose engine call threw and were dropped by the job's `catch`.
+    // Without this the census silently loses rows: chartsComputed would read
+    // like a complete sweep of the stride while some slots simply vanished.
+    // Validated as a number right after the payload parse (see above).
+    chartsSkipped: agg.chartsSkipped,
     sumOfCounts: sumOfCounts(distribution),
     elapsedMs: agg.ms,
+    // Wall-clock ceiling this census ran inside; elapsedMs/budgetMs tells an
+    // integrator how close the run came to the cliff (see BATCH_TIMEOUT_MS_DEFAULT).
+    budgetMs,
     workers: agg.workers,
     distribution,
   };
@@ -2063,8 +2195,9 @@ export const TOOLS: ToolDef[] = [
       + 'replaces `year` and eliminates the lichun trap entirely. '
       + 'FIX 2026-11-04 (2): flowDate also resolves the liuyue lunar month BY DAY — needed when a '
       + 'solar month straddles a leap-month boundary (e.g. 2023-04 = 闰二月 until 4/19, 三月 after). '
-      + 'Month-only queries over such straddles return the LATER segment\u2019s stem with '
-      + 'ambiguousMonth:true + note; give flowDate to pin the exact day. Liuyue months are LUNAR '
+      + 'Month-only queries resolve by the UNIFIED MID-MONTH RULE (2026-11-05): the lunar month '
+      + 'containing the 15th of the solar month, flagged ambiguousMonth:true + note; give flowDate '
+      + 'to pin the exact day. Liuyue months are LUNAR '
       + 'months (五虎遁 on lunarMonth; leap month uses base-month stem) — solar-term-convention '
       + 'users will diverge at month boundaries. '
       + 'NEW 2026-11-05: month-only liuyue payloads carry descriptive monthSpan (the ordered lunar '
@@ -2235,9 +2368,15 @@ export const TOOLS: ToolDef[] = [
       + 'or pass an explicit branch array / legacy hourBranch), thinned by an integer stride over '
       + 'the day×hour slot space to stay under maxCharts (~5000 default). NO random sampling — '
       + 'fully reproducible. NOT population-representative: uniform dates, no birth-rate weighting '
-      + '— treat counts as a calendar-space census, not a demographic sample. Default cap keeps '
-      + 'runtime <60 s (full 1950-2000 × 12 hours would be ~2.5 min uncapped — exceeds the 120 s '
-      + 'subprocess limit, so the stride cap is part of the contract).',
+      + '— treat counts as a calendar-space census, not a demographic sample. Cost scales with the '
+      + 'worker pool: ~15 ms/chart at the full 11-worker pool (so the ~5000-chart default runs 65–120 s), '
+      + 'rising to ~200 ms/chart if the free-memory clamp leaves one worker. The census is checked BEFORE '
+      + 'spawning against a 300 s wall-clock budget (override: ZIWEI_MCP_BATCH_TIMEOUT_MS, accepted range '
+      + '1000-3600000 ms; anything else errors instead of silently falling back), so a census that cannot '
+      + 'fit fails immediately with its own arithmetic rather than being killed mid-run. The projection is '
+      + 'the measured engine cost (~200 ms/chart CPU) divided by the expected worker pool. Full '
+      + '1950–2000 '
+      + '× 12 hours is ~224 k slots uncapped, which is why the stride cap is part of the contract.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2250,7 +2389,7 @@ export const TOOLS: ToolDef[] = [
           oneOf: [{ type: 'string', enum: ['all'] }, { type: 'array', items: { type: 'integer', minimum: 0, maximum: 11 }, minItems: 1 }],
         },
         hourBranch: { type: 'integer', minimum: 0, maximum: 11, description: 'LEGACY: single fixed branch (equivalent to hours:[n]). Ignored when `hours` is given.' },
-        maxCharts: { type: 'integer', minimum: 100, maximum: 20000, default: 5000 },
+        maxCharts: { type: 'integer', minimum: 100, maximum: 20000, default: 5000, description: 'Chart ceiling for the stride. The 300 s budget guard refuses above budgetMs / (200 / workers) charts — ~17600 at the full 12-worker pool, ~6000 on a 4-worker host, sooner still when the free-memory clamp bites; raise ZIWEI_MCP_BATCH_TIMEOUT_MS on the server to allow more.' },
       },
       required: ['question', 'gender'],
       additionalProperties: false,
@@ -2333,6 +2472,15 @@ export async function dispatch(
   const sendResult = (id: number | string, result: unknown) => emit({ jsonrpc: '2.0', id, result });
   const sendError = (id: number | string | null, code: number, message: string, data?: unknown) =>
     emit({ jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data !== undefined ? { data } : {}) } });
+
+  // A bare scalar or null is a malformed REQUEST, not an internal error. Without
+  // this guard `req.id` below throws a TypeError and both transports report
+  // -32603 "internal error: cannot read properties of …", which sends integrators
+  // hunting for a crash that never happened.
+  if (req === null || typeof req !== 'object' || Array.isArray(req)) {
+    sendError(null, -32600, `invalid request: expected a JSON-RPC 2.0 object, received ${JSON.stringify(req) ?? typeof req}`);
+    return out;
+  }
 
   const id = typeof req.id === 'number' || typeof req.id === 'string' ? req.id : null;
   const isRequest = id !== null;

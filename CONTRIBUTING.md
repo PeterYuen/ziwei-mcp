@@ -48,12 +48,13 @@ From the workspace root (the repo is expected to live at
 `services/ziwei-mcp` next to `vendor/ziwei-doushu`; see README Install):
 
 ```bash
-bash services/ziwei-mcp/tests/run-tests.sh    # stdio suites A–K
+bash services/ziwei-mcp/tests/run-tests.sh    # stdio suites A–M
 ```
 
-Sections A–K cover protocol, robustness, every one of the ten tools,
-bug-fix/feature regressions, memory resilience, patterns coverage,
-school-compare coverage, and leapMonth policy coverage. The gold regression
+Sections A–M cover protocol, robustness, every one of the eleven tools,
+bug-fix/feature regressions, memory resilience + the batch time budget,
+patterns coverage, school-compare coverage, leapMonth policy coverage, the
+China-DST windows, and the flying-star 四化 layer. The gold regression
 (sections B and F) is the most important gate: the reference chart for the
 anchor birth (1986-12-08 23:45 male, lon 114.2) must stay **byte-identical**
 to `tests/gold/chart-1986.json`, and the default render to

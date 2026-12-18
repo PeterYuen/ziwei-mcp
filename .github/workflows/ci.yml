@@ -66,9 +66,17 @@ jobs:
           # production defaults in run-tests.sh section I; here the daemon is
           # permissive so the suite's burst of ~25 POSTs (incl. code()-style
           # checks that cannot retry) is not throttled into false failures.
+          # The batch budget is pinned to 600 s for the same reason: HTTP test
+          # 16 fires the FULL-RANGE DEFAULT census (~4968 charts), which needs
+          # ~4-5 min on this 4-vCPU runner — under the 300 s production default
+          # the kill timer would fire before the census finishes, so the test
+          # would measure runner speed instead of non-blocking behaviour. The
+          # guard's accept/refuse boundary is covered in the stdio suite
+          # (sections H/H2) under explicit dials; 600 s keeps 14b's 18408-chart
+          # refusal intact (it projects ~920 s at 4 workers).
           printf '%s' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > services/ziwei-mcp/.token
           chmod 600 services/ziwei-mcp/.token
-          ZIWEI_MCP_PORT=9879 ZIWEI_MCP_HOST=127.0.0.1 ZIWEI_MCP_RATE_PER_MIN=100000 ZIWEI_MCP_RATE_BURST=100000 \
+          ZIWEI_MCP_PORT=9879 ZIWEI_MCP_HOST=127.0.0.1 ZIWEI_MCP_RATE_PER_MIN=100000 ZIWEI_MCP_RATE_BURST=100000 ZIWEI_MCP_BATCH_TIMEOUT_MS=600000 \
             vendor/ziwei-doushu/node_modules/.bin/tsx services/ziwei-mcp/http.ts \
             > daemon.log 2>&1 &
           echo $! > daemon.pid
