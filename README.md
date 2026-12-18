@@ -147,7 +147,7 @@ HTTP instead of `command`; replace `<host>` and read the token from `.token`):
 | `ziwei_solar_lunar` | bidirectional solar⇄lunar conversion + four-pillars for the result (1900–2050) |
 | `ziwei_selftest` | built-in gold-standard regression self-test → `{pass, checks[]}`, deterministic |
 | `ziwei_compatibility` | 合盤 two-person comparison on vendored `heming-knowledge.ts` — structured findings, no invented score |
-| `ziwei_batch_stats` | corpus distributions over DETERMINISTIC day×hour enumeration (`hours:"all"` default since 2026-11-04; no random sampling; not population-representative). Counts are **per-star occurrences**, not per-chart — sum can exceed `chartsComputed`; see note below. Census is budget-checked before spawning (`ZIWEI_MCP_BATCH_TIMEOUT_MS`, 300 s default) |
+| `ziwei_batch_stats` | corpus distributions over DETERMINISTIC day×hour enumeration (`hours:"all"` default since 2026-11-04; no random sampling; not population-representative). Counts are **per-star occurrences**, not per-chart — sum can exceed `chartsComputed`; see note below. Census is budget-checked in the compute child before any Worker is created (`ZIWEI_MCP_BATCH_TIMEOUT_MS`, 300 s default) |
 | `ziwei_school_compare` | same birth under each convention the engine honours (lateZishi × leapMonth) + diff summary |
 | `ziwei_render` | 12-palace grid as pure-string SVG (4×4 + center meta, siHua color-coded) |
 
@@ -381,7 +381,7 @@ every existing gold assertion is unaffected.
 ## Tests
 
 ```bash
-bash services/ziwei-mcp/tests/run-tests.sh     # stdio A-M, 17/17 (E = all-tools batch, F = bugfix/feature regression incl. 2026-11-05 unified straddle rule, G = 2026-11-05 deep-fix suite: mirror cross-check, jiFlags, lunarMonth four-path table, bounds, day-shift, ignoredKeys, H = batch-stats memory resilience + pre-spawn time-budget guard, I = patterns, J = school-compare, K = leapMonth across calendar-aware tools, L = 2026-12-09 chinaDST, M = 2026-12-09 flying-sihua)
+bash services/ziwei-mcp/tests/run-tests.sh     # stdio A-M, 17/17 (E = all-tools batch, F = bugfix/feature regression incl. 2026-11-05 unified straddle rule, G = 2026-11-05 deep-fix suite: mirror cross-check, jiFlags, lunarMonth four-path table, bounds, day-shift, ignoredKeys, H = batch-stats memory resilience + pre-Worker time-budget guard, I = patterns, J = school-compare, K = leapMonth across calendar-aware tools, L = 2026-12-09 chinaDST, M = 2026-12-09 flying-sihua)
 bash services/ziwei-mcp/tests/http-tests.sh    # HTTP: auth, protocol, batch, gold, SSE, all tools + 2026-11-04/05 assertions + batch budget guard (46)
 ```
 
@@ -458,8 +458,12 @@ projected 364 s and was refused pre-spawn although the honest projection is
 219 s — inside budget; the default ~4968-chart call projected 412 s and died
 the same way. Refusals now begin at the measured cliff; a host
 slower than the measurement box can still out-run the projection into the kill
-timer, which is what the dial is for. The tool description's old "<60 s" claim
-was wrong and is corrected.
+timer, which is what the dial is for. This arithmetic now lives in the batch
+compute child (`batch-stats-worker.mts`) — the process that actually pays the
+engine's cost — not in the MCP protocol layer; `tools.ts` parses arguments,
+spawns the child, enforces a fixed hard-kill ceiling as a last resort, and maps
+the child's result (see CHANGES.md 2026-12-18). The tool description's old
+"<60 s" claim was wrong and is corrected.
 
 **Version** 0.3.2 → **0.4.0** (both transports; `tools/list` returns 11 tools).
 The deferred v0.4.0 hardening from PR #7 was never released, so this branch takes
@@ -474,8 +478,9 @@ layer, validation). 17/17 PASS locally 2026-12-14. Sections F and H each contain
 a `ziwei_batch_stats` census; F now runs a thinned 876-chart call (~14 s) and H
 keeps the full 4380-chart census (~65–110 s depending on load) because that is
 the shape that originally exposed the OOM kill. The census is checked against a
-300 s budget before spawning, so a slow box can no longer turn a legitimate
-request into a mid-run SIGKILL — see `ZIWEI_MCP_BATCH_TIMEOUT_MS` below.
+300 s budget in the compute child before any Worker is created, so a slow box can
+no longer turn a legitimate request into a mid-run SIGKILL — see
+`ZIWEI_MCP_BATCH_TIMEOUT_MS` below.
 
 ## Changelog — 2026-11-13 (v0.3.2: CI + full test coverage + repo hygiene)
 
@@ -683,7 +688,7 @@ section F):
    uncapped full census would be ~2.5 min and is deliberately not the default.
    *(Superseded 2026-12-14: that measurement did not hold — the same census runs
    65–110 s depending on load, so the flat 120 s kill was a cliff, not a margin.
-   The cap is now `ZIWEI_MCP_BATCH_TIMEOUT_MS` (300 s) with a pre-spawn check; see
+   The cap is now `ZIWEI_MCP_BATCH_TIMEOUT_MS` (300 s) with a pre-Worker check; see
    the v0.4.0 changelog above.)*
 
 **`ziwei_batch_stats` counting note (2026-11-04):** distribution counts are

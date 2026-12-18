@@ -484,9 +484,10 @@ echo "──── A-G: $pass passed, $fail failed"
 # originally exposed the OOM) — it is the only place in the suite that runs the
 # full unthinned day×hour enumeration.
 #
-# Second half: the census is checked BEFORE spawning against a wall-clock
-# budget. A census that cannot fit must error with its own arithmetic, not die
-# later. Measured on the dev box: 876 charts 14.1 s, 4380 charts 65.7 s, 8760
+# Second half: the census is checked against a wall-clock budget in the compute
+# layer (batch-stats-worker.mts) before any Worker is created. A census that
+# cannot fit must error with its own arithmetic, not die later. Measured on the
+# dev box: 876 charts 14.1 s, 4380 charts 65.7 s, 8760
 # charts 109-131 s — the last straddled the old hardcoded 120 s kill, which is
 # exactly why it moved.
 #
@@ -533,8 +534,9 @@ process.stdout.write(String(d.workers));
 ' "$TMP/ha.out" "$TMP/hb.out" > "$TMP/h.workers"; then
   ok "H batch-stats: 4380 charts, sum==chartsComputed, workers=$(cat "$TMP/h.workers") (≤ free-mem bound), chartsSkipped 0, pinned budgetMs echoed; 18408-chart census refused under the default budget with dial+ceiling"; else bad "H batch-stats memory resilience + budget guard"; fi
 
-# H2: the budget dial itself (2026-12-14). Both halves fail BEFORE the spawn, so
-# they cost no census time. A lowered ceiling must be honoured — the same census
+# H2: the budget dial itself (2026-12-14). Both halves fail before any Worker is
+# created (the child refuses up front), so they cost no census time. A lowered
+# ceiling must be honoured — the same census
 # H just ran successfully must be refused at 5 s — and an unusable value must be
 # rejected outright, not silently defaulted to 300 s: ZIWEI_MCP_BATCH_TIMEOUT_MS
 # =300000000 would otherwise read like a working ceiling while disabling the

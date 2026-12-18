@@ -60,7 +60,7 @@ import {
 } from '../../vendor/ziwei-doushu/lib/ziwei/heming-knowledge';
 import type { LunarMonthPolicy } from '../../vendor/ziwei-doushu/lib/ziwei/algorithm';
 import { spawn } from 'node:child_process';
-import { freemem, availableParallelism } from 'node:os';
+import { freemem } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname as dirnameOf, join as joinPath } from 'node:path';
 
@@ -1467,74 +1467,18 @@ const BATCH_STATS_QUESTIONS = [
   'wuxingJu-distribution',
 ] as const;
 
-// ── batch wall-clock budget (2026-12-14) ────────────────────────────────────
-// Measured here: ~15 ms/chart across 11 workers (876 → 14.1 s, 1460 → 22.0 s,
-// 4380 → 65.7 s), but the SAME 4380-chart census has been observed at ~108 s
-// under load — a 1.6× spread from machine state, not from the code. The old
-// flat 120 s kill therefore sat on a cliff: the *default* maxCharts=5000 needs
-// ~75-123 s depending on load, and any census above ~8000 charts was a
-// guaranteed `timed out after 120 s (killed)` regardless of what was asked.
-//
-// Two changes: the kill timer is configurable (the spawn is fully async since
-// the DEEP FIX 2026-11-05, so nothing is protected by a short cap), and the
-// census is checked BEFORE spawning so an impossible request errors with its
-// own arithmetic instead of dying 300 s later. Auto-shrinking the stride to fit
-// was rejected: stride decides which slots get counted, so a load-dependent
-// stride would make results machine-dependent and contradict this tool's own
-// "reproducible, NOT random sampling" promise.
-//
-// The dial is validated, not silently defaulted. An out-of-range or unparseable
-// value used to fall back to 300000 without saying so, which is actively
-// misleading: ZIWEI_MCP_BATCH_TIMEOUT_MS=300000000 (an extra zero) would
-// effectively disable the guard while the tool still echoed budgetMs, so the
-// operator would believe a 300 s ceiling was in force.
-const BATCH_TIMEOUT_MS_DEFAULT = 300000;
-const BATCH_TIMEOUT_MS_MIN = 1000;
-const BATCH_TIMEOUT_MS_MAX = 3_600_000; // one hour: past that the answer is a
-// batch job, not a tool call, and a longer ceiling just hides a misconfiguration.
-function batchTimeoutMs(): { ms: number; invalid: string | null } {
-  const raw = process.env.ZIWEI_MCP_BATCH_TIMEOUT_MS;
-  if (raw === undefined || raw === '') return { ms: BATCH_TIMEOUT_MS_DEFAULT, invalid: null };
-  const v = Number(raw);
-  if (!Number.isFinite(v) || v < BATCH_TIMEOUT_MS_MIN || v > BATCH_TIMEOUT_MS_MAX) {
-    return {
-      ms: BATCH_TIMEOUT_MS_DEFAULT,
-      invalid: `ZIWEI_MCP_BATCH_TIMEOUT_MS=${JSON.stringify(raw)} is not a number in `
-        + `[${BATCH_TIMEOUT_MS_MIN}, ${BATCH_TIMEOUT_MS_MAX}] ms — refusing to guess the budget`,
-    };
-  }
-  return { ms: Math.floor(v), invalid: null };
-}
-// The honest per-chart engine cost. Measured: ~15 ms/chart wall-clock across the
-// full 11-worker pool (876 charts 14.1 s, 4380 charts 65.7 s), i.e. roughly 165–180 ms
-// of engine CPU per chart (wall × pool ÷ charts, across runs); 200 is the top of
-// that range rounded up with ~10% headroom.
-// Wall-clock scales as CPU/workers (perChartMs below), and that scaling matters:
-// without the division the guard would under-predict exactly the memory-tight hosts
-// that already have an OOM history here.
-//
-// History: the first version of this constant was 330 — the back-solved 165 doubled
-// for safety — which stacked a 2× factor on top of a measurement and over-penalised
-// low worker counts. On a 4-worker host (a GitHub-class runner) the 4380-chart census
-// projected 364 s against the 300 s budget and was refused pre-spawn, although the
-// honest projection for the same census is 219 s — inside budget; the DEFAULT
-// ~4968-chart call (1950–2000, maxCharts 5000) projected 412 s and died the same
-// way, so the tool's own default was unusable on ≤4-core machines. With the measured
-// mean, refusals begin at the cliff instead of ~2× before it. A host slower than the
-// measurement box can still out-run the estimate into the kill timer — that is what
-// the budget dial is for, and the refusal message names it.
-const BATCH_CPU_MS_PER_CHART = 200;
-// Same clamp as batch-stats-worker.mts (12 cap, CPU parallelism, ~512 MB/worker
-// free-memory bound). The number is also handed to the child as `workers`, so
-// the worker's own clamp becomes a ceiling on top of it: it can drop to fewer
-// workers if memory shrinks between here and there, but it can never exceed
-// what the estimate assumed. Without that handoff the two freemem() reads could
-// disagree in either direction and the SIGKILL would fire instead of this guard.
-function batchWorkersExpected(): number {
-  const par = typeof availableParallelism === 'function' ? availableParallelism() : 8;
-  const memCap = Math.max(1, Math.floor(freemem() / (512 * 1024 * 1024)));
-  return Math.max(1, Math.min(12, par, memCap));
-}
+// ── batch subprocess lifecycle (MCP layer) ──────────────────────────────────
+// All engine resource governance — worker-pool sizing, the per-chart cost
+// model, the ZIWEI_MCP_BATCH_TIMEOUT_MS dial and its validation, and the
+// feasibility guard (runs in the child before any Worker is created) — lives
+// in the batch compute layer
+// (batch-stats-worker.mts), because that is the process that actually loads the
+// engine and pays its cost. tools.ts is a thin protocol adapter: parse args,
+// spawn the child, reap it, validate the returned payload, map it to a tool
+// result. This constant is only the last-resort reaper ceiling — the max soft
+// budget (1 h) + 60 s margin — so a hung child can never outlive it; the child
+// always self-reports budget timeouts first, with real arithmetic.
+const BATCH_HARD_KILL_MS = 3_660_000;
 
 /** Parse the `hours` param: 'all' (default, 12 branches) or int array 0..11. */
 function parseHoursParam(v: unknown): number[] {
@@ -1549,11 +1493,6 @@ function parseHoursParam(v: unknown): number[] {
 
 async function toolZiweiBatchStats(args: any): Promise<unknown> {
   if (args === null || typeof args !== 'object') throw new ToolError('arguments must be an object');
-  // Validate the budget dial before any work: an unusable override is a
-  // configuration bug, and saying so is cheaper than running a census whose
-  // ceiling nobody agrees on. See BATCH_TIMEOUT_MS_DEFAULT.
-  const { ms: budgetMs, invalid: budgetInvalid } = batchTimeoutMs();
-  if (budgetInvalid) throw new ToolError(budgetInvalid);
   const question = args.question;
   if (!BATCH_STATS_QUESTIONS.includes(question)) {
     throw new ToolError(`question must be one of ${BATCH_STATS_QUESTIONS.join(' | ')}`);
@@ -1574,26 +1513,9 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
   const dayCount = Math.round((Date.UTC(y2, 11, 31) - Date.UTC(y1, 0, 1)) / 86400000) + 1;
   const slots = dayCount * hours.length; // deterministic stride now over day×hour space
   const stride = Math.max(1, Math.ceil(slots / maxCharts));
-  const charts = Math.ceil(slots / stride);
 
-  // Pre-spawn budget check (see BATCH_TIMEOUT_MS_DEFAULT): refuse work that
-  // cannot fit the window instead of paying for the spawn and the elapsed
-  // minutes. `fits` is the only advice that makes sense here: the guard only
-  // fires when charts > fits, and charts <= maxCharts always, so maxCharts > fits
-  // is guaranteed — a Math.min() of the two could only ever return fits.
-  const workers = batchWorkersExpected();
-  const perChartMs = Math.ceil(BATCH_CPU_MS_PER_CHART / workers);
-  const estMs = charts * perChartMs;
-  if (estMs > budgetMs) {
-    const fits = Math.floor(budgetMs / perChartMs);
-    throw new ToolError(
-      `ziwei_batch_stats: ${slots} slots / stride ${stride} = ${charts} charts ` +
-      `needs ~${Math.round(estMs / 1000)} s at ${workers} worker${workers === 1 ? '' : 's'} ` +
-      `(~${perChartMs} ms/chart), over the ${Math.round(budgetMs / 1000)} s budget. ` +
-      `Lower maxCharts to <= ${fits} or raise ` +
-      `ZIWEI_MCP_BATCH_TIMEOUT_MS (> ${Math.round(estMs)}).`,
-    );
-  }
+  // The feasibility guard lives in batch-stats-worker.mts now (the process that
+  // pays the engine's cost); tools.ts just spawns and maps the outcome.
 
   const HERE = dirnameOf(fileURLToPath(import.meta.url));
   // Windows fix: spawn node + tsx CLI entry instead of the POSIX-only
@@ -1608,23 +1530,23 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
   // DEEP FIX 2026-11-05: async spawn instead of execFileSync — the old
   // synchronous 120 s call blocked the whole event loop, so /health and every
   // concurrent request queued behind the batch. Same contract otherwise, except
-  // the kill timer is now the validated budget dial rather than a hardcoded 120 s.
-  // `workers` is passed down so the child's clamp can only ever reduce, never
-  // exceed, the parallelism this guard priced the census at.
+  // the kill timer is now the fixed hard-kill ceiling (the child enforces the
+  // budget dial itself). The child sizes its own worker pool; tools.ts no longer
+  // prices parallelism or passes `workers` down.
   const agg: any = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [tsx, worker, JSON.stringify({
-      y1, y2, gender, hours, startDayOffset: startOffset, dayCount, stride, workers,
+      y1, y2, gender, hours, startDayOffset: startOffset, dayCount, stride,
     })], { stdio: ['ignore', 'pipe', 'pipe'] });
     let raw = '';
     let err = '';
     let killed = false;
-    const timer = setTimeout(() => { killed = true; child.kill('SIGKILL'); }, budgetMs);
+    const timer = setTimeout(() => { killed = true; child.kill('SIGKILL'); }, BATCH_HARD_KILL_MS);
     child.stdout.on('data', (c: Buffer) => { raw += c; });
     child.stderr.on('data', (c: Buffer) => { err += c; });
     child.on('error', (e) => { clearTimeout(timer); reject(new ToolError(`batch-stats worker failed: ${e?.message ?? e}`)); });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
-      if (killed) return reject(new ToolError(`batch-stats worker timed out after ${Math.round(budgetMs / 1000)} s (killed; raise ZIWEI_MCP_BATCH_TIMEOUT_MS to allow longer)`));
+      if (killed) return reject(new ToolError(`batch-stats worker exceeded the ${Math.round(BATCH_HARD_KILL_MS / 1000)} s hard ceiling (killed; a hang is likely — the child normally self-reports budget timeouts, so raise ZIWEI_MCP_BATCH_TIMEOUT_MS only if a legitimate census needs longer)`));
       // OOM kill surfaces as exit 137 (shell convention) or SIGKILL (direct).
       if (code === 137 || (code === null && signal === 'SIGKILL')) {
         return reject(new ToolError(`batch-stats worker killed by SIGKILL (likely OOM — free memory at spawn ~${Math.round(freeAtSpawn / (1024 * 1024))} MB; worker count was clamped, see CHANGES.md v0.3.1)`));
@@ -1633,7 +1555,7 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
       try { resolve(JSON.parse(raw)); } catch { reject(new ToolError('batch-stats worker returned unparseable output')); }
     });
   });
-  if (!agg.ok) throw new ToolError('batch-stats worker reported failure');
+  if (!agg.ok) throw new ToolError(agg.error?.message ?? 'batch-stats worker reported failure');
   // The worker payload must carry chartsSkipped (batch-stats-worker.mts). The
   // first cut of this field read `agg.chartsSkipped ?? 0` — a key the worker
   // never emitted — so it sat at 0 and the census could lose rows silently.
@@ -1671,8 +1593,9 @@ async function toolZiweiBatchStats(args: any): Promise<unknown> {
     sumOfCounts: sumOfCounts(distribution),
     elapsedMs: agg.ms,
     // Wall-clock ceiling this census ran inside; elapsedMs/budgetMs tells an
-    // integrator how close the run came to the cliff (see BATCH_TIMEOUT_MS_DEFAULT).
-    budgetMs,
+    // integrator how close the run came to the cliff. Sourced from the child's
+    // own budget (batch-stats-worker.mts), not recomputed here.
+    budgetMs: agg.budgetMs,
     workers: agg.workers,
     distribution,
   };
@@ -2370,10 +2293,10 @@ export const TOOLS: ToolDef[] = [
       + 'fully reproducible. NOT population-representative: uniform dates, no birth-rate weighting '
       + '— treat counts as a calendar-space census, not a demographic sample. Cost scales with the '
       + 'worker pool: ~15 ms/chart at the full 11-worker pool (so the ~5000-chart default runs 65–120 s), '
-      + 'rising to ~200 ms/chart if the free-memory clamp leaves one worker. The census is checked BEFORE '
-      + 'spawning against a 300 s wall-clock budget (override: ZIWEI_MCP_BATCH_TIMEOUT_MS, accepted range '
+      + 'rising to ~200 ms/chart if the free-memory clamp leaves one worker. The census is checked in the compute child before any Worker is created, against a 300 s '
+      + 'wall-clock budget (override: ZIWEI_MCP_BATCH_TIMEOUT_MS, accepted range '
       + '1000-3600000 ms; anything else errors instead of silently falling back), so a census that cannot '
-      + 'fit fails immediately with its own arithmetic rather than being killed mid-run. The projection is '
+      + 'fit fails fast with its own arithmetic rather than being killed mid-run. The projection is '
       + 'the measured engine cost (~200 ms/chart CPU) divided by the expected worker pool. Full '
       + '1950–2000 '
       + '× 12 hours is ~224 k slots uncapped, which is why the stride cap is part of the contract.',

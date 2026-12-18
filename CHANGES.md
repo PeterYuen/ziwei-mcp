@@ -5,7 +5,80 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); dates and
 versions newest first. Version numbers apply to both transports (stdio and
 Streamable HTTP) unless noted.
 
-## 2026-12-17 — batch guard: honest cost model + chartsSkipped actually plumbed
+## 2026-12-18 — engine resource governance moved out of the MCP layer
+
+**The principle: MCP is MCP.** `tools.ts` is a protocol adapter — it parses
+arguments, spawns the compute child, reaps it, validates the returned payload,
+and maps it to a tool result. It is *not* the place to size a worker pool, model
+the engine's per-chart cost, or decide whether a census fits the budget: that is
+the engine's appetite, and the process that actually loads the engine and pays
+its cost is `batch-stats-worker.mts`. The 2026-12-14 change had put that logic in
+`tools.ts` simply because the spawn lived there. It is now where it belongs.
+
+### Changed
+- **Relocated to `batch-stats-worker.mts`:** the worker-pool sizing (`min(12,
+  availableParallelism, freemem/512 MB)` — now the *sole* sizer), the
+  `BATCH_CPU_MS_PER_CHART = 200` cost model, the `ZIWEI_MCP_BATCH_TIMEOUT_MS` dial
+  and its range validation, the feasibility guard (before any Worker), and an internal
+  wall-clock timer that tears the workers down and reports a clean budget timeout
+  if a slow host over-runs the priced estimate. The child refuses *before creating
+  any `Worker`*, so an impossible census still fails fast and clear — no engine
+  heaps are spun up.
+- **`tools.ts` keeps only:** argument parsing, `spawn`, a fixed last-resort
+  hard-kill reaper (`BATCH_HARD_KILL_MS = 3_660_000` — max soft budget + 60 s, so
+  the child always self-reports first), the `chartsSkipped` payload check, and
+  result mapping. `budgetMs`/`workers` in the result are now sourced from the
+  child's payload, not recomputed in the MCP layer.
+- **Child↔parent contract:** the child now always writes a JSON object to stdout —
+  `{ ok: true, … }` on success, `{ ok: false, error: { message } }` for a budget
+  refusal or timeout (both exit 0); `tools.ts` maps `ok:false` to an `isError`
+  tool result carrying the real arithmetic. Genuine crashes still exit non-zero.
+
+### Why the user-facing behaviour is unchanged
+The refusal text, the `budgetMs`/`workers` echoes, the dial's accepted range, and
+the accept/refuse boundary are all byte-identical to 2026-12-17 — the arithmetic
+just moved. The one observable difference: an impossible request now boots one
+lightweight child (~1-2 s) before refusing, instead of refusing in-process; no
+engine Workers are created, so it still fails fast.
+
+### Side benefit
+The old design had the parent *and* the child each read `freemem()` to size the
+pool, which could disagree and let the SIGKILL fire instead of the guard. With a
+single sizer in the child, that race is gone by construction.
+
+### Behaviour deltas this relocation surfaced (found in review, not by the suites)
+Three narrow cases differ from 2026-12-17. None changes the accept/refuse
+boundary, but each is worth stating so the "arithmetic just moved" claim above
+stays honest:
+- **A child that hangs during *boot* is now reaped at the hard ceiling, not the
+  budget.** The child's own budget timer is registered after `tsx` resolves the
+  module graph; if it wedges during startup (a bad resolution, a stuck engine
+  import) that timer never arms, so the fixed `BATCH_HARD_KILL_MS` reaper fires
+  instead of the old budget-driven kill. This is bounded (≤ 1 h + 60 s vs the
+  census's own projection) and only affects the one failure class the reaper is
+  explicitly the last resort for — a census that *starts* normally is still
+  bounded by the child's budget timer exactly as before.
+- **An overrun now names the worker error.** If the budget timer fires *and* a
+  worker had genuinely failed (e.g. an engine import error that happened to
+  coincide with the timer), the message used to read as a plain budget overrun.
+  It now appends `(last worker error: …)` so a real fault is not masked by the
+  timer.
+- **A census that finishes inside the race window reports success even if
+  `elapsedMs` nudges past `budgetMs`.** When the timer fires at the same moment
+  every worker has already fulfilled, the work is genuinely done; tearing it
+  down to honour a ceiling it already met would be worse than reporting it. The
+  old code would have SIGKILLed here. The result is correct, only the
+  `elapsedMs`/`budgetMs` ratio can read slightly over 1.
+- The clamp log now names the *binding* constraint (`CPU parallelism (N cores)`
+  vs `free memory … (~512 MB/worker)`) instead of always blaming free memory,
+  which was misleading on an ordinary 4-core box where cores, not RAM, bound it.
+
+### Tests
+Unchanged: stdio **17/17**, HTTP **46/46** (section H's census echo + refusal and
+H2's dial validation now flow through the child), `tsc --noEmit` parity with the
+baseline (same 13 pre-existing errors, none new).
+
+
 
 Pre-merge source review of the 2026-12-14 budget hardening (one pass here, one
 independent pass by the `pi` agent) found two real defects in that change. Both
@@ -312,7 +385,7 @@ bump, no HTTPS docs.
 | ziwei_chart | gold byte-identity, true-solar, no-longitude inertness, robustness, rawInput/ignoredKeys, leapMonth policy table | A, B, D, F, G, K |
 | ziwei_patterns | detectors, strict 定贵局 fixtures, 空宫借星, validation, leapMonth | **I** (new), A |
 | ziwei_sihua_layers | liunian/liuyue/liuri/liushi/daxian, lichun + straddle rules, yearWindow, four-path agreement table, bounds | C, E, F, G, K |
-| ziwei_batch_stats | census correctness, hours:all, memory clamp, OOM surfacing, pre-spawn time-budget guard | E, F, H |
+| ziwei_batch_stats | census correctness, hours:all, memory clamp, OOM surfacing, pre-Worker time-budget guard | E, F, H |
 | ziwei_flying_sihua | natalSihua landing palaces cross-checked against ziwei_chart, selfSihua, 来因宫, palace-name spellings, validation | **M** (new) |
 | ziwei_compatibility | structure, mirror cross-check, jiFlags 夫妻, daXianCheck | E, F, G |
 | ziwei_from_city | EN/zh city resolution, unknown-city suggestions, override, leapMonth ignoredKeys | E, K |

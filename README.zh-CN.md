@@ -288,7 +288,7 @@ streamable HTTP；请代换 `<host>` 并从 `.token` 读取 token）：
 ## 测试
 
 ```bash
-bash services/ziwei-mcp/tests/run-tests.sh     # stdio A-M，17/17（E = 全工具批次，F = bugfix/feature 回归含 2026-11-05 统一跨段规则，G = 2026-11-05 深度修正套件：镜射交叉检查、jiFlags、lunarMonth 四路径表、边界、日位移、ignoredKeys，H = batch-stats 内存韧性 + spawn 前时间预算守卫，I = 格局，J = 流派对比，K = 闰月跨日历感知工具，L = 2026-12-09 中国大陆夏令时，M = 2026-12-09 飞星四化）
+bash services/ziwei-mcp/tests/run-tests.sh     # stdio A-M，17/17（E = 全工具批次，F = bugfix/feature 回归含 2026-11-05 统一跨段规则，G = 2026-11-05 深度修正套件：镜射交叉检查、jiFlags、lunarMonth 四路径表、边界、日位移、ignoredKeys，H = batch-stats 内存韧性 + 创建 Worker 前的时间预算守卫，I = 格局，J = 流派对比，K = 闰月跨日历感知工具，L = 2026-12-09 中国大陆夏令时，M = 2026-12-09 飞星四化）
 bash services/ziwei-mcp/tests/http-tests.sh    # HTTP：auth、protocol、batch、gold、SSE、全部工具 + 2026-11-04/05 断言 + batch 预算守卫（46）
 ```
 
@@ -337,7 +337,7 @@ PR #7 那批被推迟的 v0.4.0 加固从未发布，故本批次取此 minor �
 在负载下曾测得约 108 秒 —— 1.6 倍的离散，使预设 `maxCharts: 5000`（约 75–123
 秒）正好压在边界，超过约 8000 图则必然中途被杀。现在 kill 计时器改为可配置
 `ZIWEI_MCP_BATCH_TIMEOUT_MS`（预设 **300 秒**；自 2026-11-05 起 spawn 已是异步，
-放宽上限不影响并发），并在 spawn **之前**检查普查规模，超出预算者直接回传算术
+放宽上限不影响并发），并在计算子进程内、创建任何 Worker **之前**检查普查规模，超出预算者直接回传算术
 式而非中途死亡。自动缩小 stride 的方案已被否决：stride 决定哪些时段被计入，
 随负载而变会让结果依赖机器，违反本工具「可重现、非随机抽样」的承诺。结果现
 在会同时回传 `budgetMs` 与 `elapsedMs`，以及 `chartsSkipped`（引擎出错而被普查丢弃的图数）。
@@ -348,7 +348,7 @@ PR #7 那批被推迟的 v0.4.0 加固从未发布，故本批次取此 minor �
 所在宫、宫名拼法、`leapMonth` 会一路影响到飞星层、参数校验）。本機 17/17 PASS
 （2026-12-14）。F 与 H 各含一次 `ziwei_batch_stats` 普查：F 现在走 thin 过的
 876 图（约 14 秒），H 保留完整 4380 图（依负载约 65–110 秒），因为它正是最初
-暴露 OOM 被杀的那种规模。普查会在 spawn 前对照 300 秒预算检查，详见上方
+暴露 OOM 被杀的那种规模。普查会在计算子进程内、创建任何 Worker 前对照 300 秒预算检查，详见上方
 `ZIWEI_MCP_BATCH_TIMEOUT_MS`。
 
 ## 变更记录 —— 2026-11-13（v0.3.2：CI + 完整测试覆盖 + 仓库治理文件）
@@ -531,7 +531,7 @@ byte 相同；自测现为 **13 项检查**（新增 `lunarMonthDirect2026`）�
    完整统计约需 2.5 分钟，刻意不作预设。
    *（2026-12-14 已被取代：该实测未能在不同机器/负载下复现 —— 同一次普查约需
    65–110 秒，固定的 120 秒 kill 是悬崖而非余量。上限现为 `ZIWEI_MCP_BATCH_TIMEOUT_MS`
-   （300 秒）并加 spawn 前预算检查；见上方 v0.4.0 变更记录。）*
+   （300 秒）并加创建 Worker 前的预算检查；见上方 v0.4.0 变更记录。）*
 
 **`ziwei_batch_stats` 计数说明（2026-11-04）：** 分布计数为**每星出现次数，
 非每命盘** —— 命宫含两颗主星的命盘（例如太阳巨门）会同时贡献两笔计数，
